@@ -12,6 +12,7 @@ import android.os.Bundle
 import android.os.Environment
 import android.view.View
 import android.webkit.CookieManager
+import android.webkit.DownloadListener
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -61,6 +62,16 @@ object WebViewConfigurator {
             isAudio: Boolean,
             sourceUrl: String = "",
         ) {}
+        fun onInternalDownloadRequested(
+            url: String,
+            fileName: String,
+            mimeType: String?,
+            userAgent: String?,
+            contentDisposition: String?,
+            contentLength: Long,
+            refererUrl: String,
+            isAudio: Boolean,
+        ): Boolean = false
         fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback)
         fun onHideCustomView()
         fun onPageFinished(tab: AppTab, view: WebView)
@@ -134,33 +145,15 @@ object WebViewConfigurator {
             webView.reload()
         }
 
-        // File downloads routed through Android DownloadManager (and WebBridge for blob:/data:)
-        webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
-            if (url.isNullOrBlank()) {
-                callbacks.onDownloadEvent(R.string.download_failed, null, false)
-                return@setDownloadListener
-            }
-            val parsedName = extractFileNameFromDisposition(contentDisposition)
-            if (url.startsWith("blob:", ignoreCase = true) || url.startsWith("data:", ignoreCase = true)) {
-                WebBridge.handleBrowserDownloadUrl(webView, url, parsedName)
-                return@setDownloadListener
-            }
-            val parsed = Uri.parse(url)
-            if (!"https".equals(parsed.scheme, ignoreCase = true)) {
-                callbacks.onDownloadEvent(R.string.download_failed, null, false)
-                return@setDownloadListener
-            }
-            startDownload(
+        // Catch every download request inside the app (internal downloader for songs, never handed to browser)
+        webView.setDownloadListener(
+            StreamHubDownloadListener(
                 context = context,
-                uri = parsed,
-                userAgent = userAgent,
-                contentDisposition = contentDisposition,
-                mimeType = mimeType,
-                suggestedName = parsedName,
-                forceAudio = (tab == AppTab.MUSIC),
+                webView = webView,
+                tab = tab,
                 callbacks = callbacks,
-            )
-        }
+            ),
+        )
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -188,16 +181,37 @@ object WebViewConfigurator {
                     Regex("(/download|/dl)([/?]|$)|[?&](download|dl|export|attachment)=", RegexOption.IGNORE_CASE)
                         .containsMatchIn(uri.toString())
                 if (tab == AppTab.MUSIC && looksLikeDownload && (request.hasGesture() || !isAllowedHost(uri.host, tab))) {
-                    enqueueDirectDownload(
-                        context = context,
-                        url = uri.toString(),
-                        userAgent = view.settings.userAgentString,
+                    val urlStr = uri.toString()
+                    val pathName = uri.lastPathSegment?.takeIf { LocalMusicRepository.isAudioFileName(it) }
+                    val (resolvedName, resolvedMime) = resolveAudioFileNameAndMime(
+                        url = urlStr,
+                        suggestedName = pathName,
                         contentDisposition = null,
                         mimeType = null,
-                        suggestedName = uri.lastPathSegment?.takeIf { LocalMusicRepository.isAudioFileName(it) },
-                        forceAudio = true,
-                        callbacks = callbacks,
                     )
+                    val referer = view.url?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: tab.url
+                    val handledInternally = callbacks.onInternalDownloadRequested(
+                        url = urlStr,
+                        fileName = resolvedName,
+                        mimeType = resolvedMime,
+                        userAgent = view.settings.userAgentString,
+                        contentDisposition = null,
+                        contentLength = 0L,
+                        refererUrl = referer,
+                        isAudio = true,
+                    )
+                    if (!handledInternally) {
+                        enqueueDirectDownload(
+                            context = context,
+                            url = urlStr,
+                            userAgent = view.settings.userAgentString,
+                            contentDisposition = null,
+                            mimeType = null,
+                            suggestedName = pathName,
+                            forceAudio = true,
+                            callbacks = callbacks,
+                        )
+                    }
                     return true
                 }
 
@@ -433,7 +447,108 @@ object WebViewConfigurator {
         }
     }
 
-    private fun extractFileNameFromDisposition(contentDisposition: String?): String? {
+    private class StreamHubDownloadListener(
+        private val context: Context,
+        private val webView: WebView,
+        private val tab: AppTab,
+        private val callbacks: TabWebCallbacks,
+    ) : DownloadListener {
+        override fun onDownloadStart(
+            url: String?,
+            userAgent: String?,
+            contentDisposition: String?,
+            mimeType: String?,
+            contentLength: Long,
+        ) {
+            if (url.isNullOrBlank()) {
+                callbacks.onDownloadEvent(R.string.download_failed, null, false)
+                return
+            }
+
+            val parsedName = extractFileNameFromDisposition(contentDisposition)
+
+            // Catch blob: and data: song downloads and stream them through the in-app JS bridge
+            if (url.startsWith("blob:", ignoreCase = true) || url.startsWith("data:", ignoreCase = true)) {
+                WebBridge.handleBrowserDownloadUrl(webView, url, parsedName)
+                return
+            }
+
+            val parsed = Uri.parse(url)
+            if (!"https".equals(parsed.scheme, ignoreCase = true)) {
+                callbacks.onDownloadEvent(R.string.download_failed, null, false)
+                return
+            }
+
+            val guessed = parsedName
+                ?: URLUtil.guessFileName(url, contentDisposition, mimeType)
+            val isExplicitNonAudio = isExplicitNonAudioExtension(guessed)
+            val isAudio = !isExplicitNonAudio &&
+                (tab == AppTab.MUSIC || LocalMusicRepository.isAudioDownload(guessed, mimeType))
+
+            // Route song downloads directly into the app's internal HTTPS downloader
+            if (isAudio) {
+                val (safeFileName, resolvedMime) = resolveAudioFileNameAndMime(
+                    url = url,
+                    suggestedName = parsedName,
+                    contentDisposition = contentDisposition,
+                    mimeType = mimeType,
+                )
+                val referer = webView.url
+                    ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                    ?: tab.url
+                val handledInternally = callbacks.onInternalDownloadRequested(
+                    url = url,
+                    fileName = safeFileName,
+                    mimeType = resolvedMime,
+                    userAgent = userAgent ?: webView.settings.userAgentString,
+                    contentDisposition = contentDisposition,
+                    contentLength = contentLength.coerceAtLeast(0L),
+                    refererUrl = referer,
+                    isAudio = true,
+                )
+                if (handledInternally) return
+            }
+
+            // Non-audio files (or fallback) stay inside the app via DownloadManager
+            startDownload(
+                context = context,
+                uri = parsed,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                suggestedName = parsedName,
+                forceAudio = isAudio,
+                callbacks = callbacks,
+            )
+        }
+    }
+
+    private fun isExplicitNonAudioExtension(fileName: String): Boolean {
+        val lowerExt = fileName.substringAfterLast('.', "").lowercase(Locale.ROOT)
+        return lowerExt in setOf(
+            "pdf", "zip", "rar", "jpg", "jpeg", "png", "gif", "webp",
+            "txt", "json", "apk", "mp4", "mkv",
+        )
+    }
+
+    internal fun resolveAudioFileNameAndMime(
+        url: String,
+        suggestedName: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+    ): Pair<String, String> {
+        val dispositionName = extractFileNameFromDisposition(contentDisposition)
+        val raw = dispositionName
+            ?: suggestedName?.takeIf { it.isNotBlank() }
+            ?: URLUtil.guessFileName(url, contentDisposition, mimeType)
+        val ext = LocalMusicRepository.guessAudioExtension(raw, mimeType)
+        val safeName = LocalMusicRepository.sanitizeFileName(raw, ext)
+        val resolvedMime = mimeType?.takeIf { it.startsWith("audio/") }
+            ?: LocalMusicRepository.mimeForExtension(ext)
+        return safeName to resolvedMime
+    }
+
+    internal fun extractFileNameFromDisposition(contentDisposition: String?): String? {
         if (contentDisposition.isNullOrBlank()) return null
         val utf8Match = Regex("filename\\*\\s*=\\s*UTF-8''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
             .find(contentDisposition)

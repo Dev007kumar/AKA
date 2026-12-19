@@ -47,6 +47,43 @@ class DownloadQueueManager(
         startPollingIfNeeded()
     }
 
+    fun registerInternalItem(
+        id: String,
+        fileName: String,
+        sourceUrl: String,
+        mimeType: String?,
+        totalBytes: Long,
+        isAudio: Boolean = true,
+    ) {
+        val item = DownloadQueueItem(
+            id = id,
+            fileName = fileName.ifBlank { "song.mp3" },
+            sourceUrl = sourceUrl,
+            mimeType = mimeType,
+            downloadManagerId = null,
+            isBlob = false,
+            isAudio = isAudio,
+            totalBytes = totalBytes.coerceAtLeast(0L),
+            status = DownloadStatus.DOWNLOADING,
+        )
+        _items.update { listOf(item) + it.filterNot { existing -> existing.id == id } }
+    }
+
+    fun updateItemMeta(
+        id: String,
+        fileName: String? = null,
+        mimeType: String? = null,
+        totalBytes: Long = 0L,
+    ) {
+        updateItem(id) { item ->
+            item.copy(
+                fileName = fileName?.takeIf { it.isNotBlank() } ?: item.fileName,
+                mimeType = mimeType?.takeIf { it.isNotBlank() } ?: item.mimeType,
+                totalBytes = if (totalBytes > 0L) totalBytes else item.totalBytes,
+            )
+        }
+    }
+
     fun registerBlobItem(id: String, fileName: String, mimeType: String?, totalBytes: Long) {
         val item = DownloadQueueItem(
             id = id,
@@ -61,6 +98,10 @@ class DownloadQueueManager(
     }
 
     fun updateBlobProgress(id: String, addedBytes: Long) {
+        updateItemProgress(id, addedBytes)
+    }
+
+    fun updateItemProgress(id: String, addedBytes: Long) {
         _items.update { list ->
             list.map { item ->
                 if (item.id == id && item.status == DownloadStatus.DOWNLOADING) {

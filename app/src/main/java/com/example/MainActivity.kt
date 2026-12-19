@@ -47,7 +47,9 @@ import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
 import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.example.ui.theme.StreamHubTheme
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -166,6 +168,7 @@ class MainActivity : ComponentActivity(),
 
     private val activeBlobDownloads = ConcurrentHashMap<String, ActiveBlobDownload>()
     private val pendingDmDownloads = ConcurrentHashMap<Long, PendingDmDownload>()
+    private val activeInternalDownloads = ConcurrentHashMap<String, Job>()
 
     // Automatically detects completed in-app audio downloads, mirrors them to public Music/StreamHub, and refreshes Offline tab
     private val downloadCompleteReceiver = object : BroadcastReceiver() {
@@ -220,11 +223,14 @@ class MainActivity : ComponentActivity(),
 
                 if (shouldFallback && pending != null) {
                     downloadQueueManager.removeItem("dm_$completedId")
-                    downloadHttpsAudioFallback(
+                    startInternalAudioDownload(
                         url = pending.sourceUrl,
                         suggestedFileName = pending.fileName,
                         mimeType = pending.mimeType,
                         userAgent = pending.userAgent,
+                        contentDispositionHint = null,
+                        contentLengthHint = 0L,
+                        refererUrl = AppTab.MUSIC.url,
                     )
                     return@launch
                 }
@@ -373,15 +379,24 @@ class MainActivity : ComponentActivity(),
         }
 
         override fun onDirectAudioDownloadRequested(url: String, fileName: String, mimeType: String) {
-            WebViewConfigurator.enqueueDirectDownload(
-                context = this@MainActivity,
+            val (safeName, resolvedMime) = WebViewConfigurator.resolveAudioFileNameAndMime(
                 url = url,
-                userAgent = musicWebView.settings.userAgentString,
+                suggestedName = fileName.ifBlank { null },
                 contentDisposition = null,
                 mimeType = mimeType.ifBlank { null },
-                suggestedName = fileName.ifBlank { null },
-                forceAudio = true,
-                callbacks = this@MainActivity,
+            )
+            val referer = musicWebView.url
+                ?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: AppTab.MUSIC.url
+            onInternalDownloadRequested(
+                url = url,
+                fileName = safeName,
+                mimeType = resolvedMime,
+                userAgent = musicWebView.settings.userAgentString,
+                contentDisposition = null,
+                contentLength = 0L,
+                refererUrl = referer,
+                isAudio = true,
             )
         }
 
@@ -890,6 +905,7 @@ class MainActivity : ComponentActivity(),
 
     private fun cancelDownloadItem(item: DownloadQueueItem) {
         val cancelled = downloadQueueManager.cancelItem(item.id)
+        activeInternalDownloads.remove(item.id)?.cancel()
         if (cancelled?.isBlob == true) {
             val active = activeBlobDownloads.remove(item.id)
             if (active != null) {
@@ -909,16 +925,29 @@ class MainActivity : ComponentActivity(),
             return
         }
         downloadQueueManager.removeItem(item.id)
-        WebViewConfigurator.enqueueDirectDownload(
-            context = this,
-            url = item.sourceUrl,
-            userAgent = musicWebView.settings.userAgentString,
-            contentDisposition = null,
-            mimeType = item.mimeType,
-            suggestedName = item.fileName,
-            forceAudio = item.isAudio,
-            callbacks = this,
-        )
+        if (item.isAudio) {
+            onInternalDownloadRequested(
+                url = item.sourceUrl,
+                fileName = item.fileName,
+                mimeType = item.mimeType,
+                userAgent = musicWebView.settings.userAgentString,
+                contentDisposition = null,
+                contentLength = item.totalBytes,
+                refererUrl = AppTab.MUSIC.url,
+                isAudio = true,
+            )
+        } else {
+            WebViewConfigurator.enqueueDirectDownload(
+                context = this,
+                url = item.sourceUrl,
+                userAgent = musicWebView.settings.userAgentString,
+                contentDisposition = null,
+                mimeType = item.mimeType,
+                suggestedName = item.fileName,
+                forceAudio = false,
+                callbacks = this,
+            )
+        }
     }
 
     private fun resolveDownloadedFile(localUriStr: String?, fallbackName: String): File? {
@@ -936,19 +965,69 @@ class MainActivity : ComponentActivity(),
         return musicDir?.let { File(it, fallbackName) }?.takeIf { it.exists() }
     }
 
-    private suspend fun downloadHttpsAudioFallback(
+    private fun startInternalAudioDownload(
         url: String,
         suggestedFileName: String,
         mimeType: String?,
         userAgent: String,
+        contentDispositionHint: String?,
+        contentLengthHint: Long,
+        refererUrl: String,
     ) {
-        val queueId = "fb_${System.currentTimeMillis()}"
+        val queueId = "in_${System.currentTimeMillis()}_${url.hashCode()}"
+        val (initialName, initialMime) = WebViewConfigurator.resolveAudioFileNameAndMime(
+            url = url,
+            suggestedName = suggestedFileName,
+            contentDisposition = contentDispositionHint,
+            mimeType = mimeType,
+        )
+        downloadQueueManager.registerInternalItem(
+            id = queueId,
+            fileName = initialName,
+            sourceUrl = url,
+            mimeType = initialMime,
+            totalBytes = contentLengthHint,
+            isAudio = true,
+        )
+        showMessage(getString(R.string.download_audio_started, initialName))
+
+        val job = lifecycleScope.launch(Dispatchers.IO) {
+            try {
+                downloadHttpsAudioInternal(
+                    queueId = queueId,
+                    url = url,
+                    suggestedFileName = initialName,
+                    mimeType = initialMime,
+                    userAgent = userAgent,
+                    contentLengthHint = contentLengthHint,
+                    refererUrl = refererUrl,
+                )
+            } finally {
+                activeInternalDownloads.remove(queueId)
+            }
+        }
+        activeInternalDownloads[queueId] = job
+    }
+
+    private suspend fun downloadHttpsAudioInternal(
+        queueId: String,
+        url: String,
+        suggestedFileName: String,
+        mimeType: String?,
+        userAgent: String,
+        contentLengthHint: Long,
+        refererUrl: String,
+    ) {
         var tempFile: File? = null
         var conn: javax.net.ssl.HttpsURLConnection? = null
+        var activeFileName = suggestedFileName
         try {
             var currentUrl = url
             var redirects = 0
+            val safeReferer = refererUrl.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: AppTab.MUSIC.url
             while (redirects < 5) {
+                kotlin.coroutines.coroutineContext.ensureActive()
                 if (!currentUrl.startsWith("https://", ignoreCase = true)) {
                     throw IllegalStateException("Non-HTTPS redirect blocked")
                 }
@@ -961,8 +1040,9 @@ class MainActivity : ComponentActivity(),
                     val cookies = CookieManager.getInstance().getCookie(currentUrl)
                         ?: CookieManager.getInstance().getCookie(AppTab.MUSIC.url)
                     if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
-                    setRequestProperty("Referer", AppTab.MUSIC.url)
+                    setRequestProperty("Referer", safeReferer)
                     setRequestProperty("Origin", AppTab.MUSIC.url.trimEnd('/'))
+                    setRequestProperty("Accept", "audio/*,*/*;q=0.8")
                 }
                 val code = conn.responseCode
                 if (code in 300..399) {
@@ -978,25 +1058,34 @@ class MainActivity : ComponentActivity(),
             }
 
             val activeConn = conn ?: throw IllegalStateException("No connection")
-            val contentLength = activeConn.contentLengthLong.coerceAtLeast(0L)
-            val resolvedMime = activeConn.contentType?.substringBefore(';')?.trim()?.ifBlank { null }
+            val contentLength = activeConn.contentLengthLong.takeIf { it > 0L } ?: contentLengthHint.coerceAtLeast(0L)
+            val responseDisposition = activeConn.getHeaderField("Content-Disposition")
+            val responseMime = activeConn.contentType?.substringBefore(';')?.trim()?.ifBlank { null }
                 ?: mimeType
-            downloadQueueManager.registerBlobItem(
+            val (resolvedName, resolvedMime) = WebViewConfigurator.resolveAudioFileNameAndMime(
+                url = currentUrl,
+                suggestedName = suggestedFileName,
+                contentDisposition = responseDisposition,
+                mimeType = responseMime,
+            )
+            activeFileName = resolvedName
+            downloadQueueManager.updateItemMeta(
                 id = queueId,
-                fileName = suggestedFileName,
+                fileName = activeFileName,
                 mimeType = resolvedMime,
                 totalBytes = contentLength,
             )
 
-            tempFile = File(cacheDir, "fb_${System.currentTimeMillis()}.tmp")
+            tempFile = File(cacheDir, "dl_${System.currentTimeMillis()}_${queueId.hashCode()}.tmp")
             val buffer = ByteArray(16 * 1024)
             activeConn.inputStream.use { input ->
                 FileOutputStream(tempFile).use { output ->
                     while (true) {
+                        kotlin.coroutines.coroutineContext.ensureActive()
                         val read = input.read(buffer)
                         if (read <= 0) break
                         output.write(buffer, 0, read)
-                        downloadQueueManager.updateBlobProgress(queueId, read.toLong())
+                        downloadQueueManager.updateItemProgress(queueId, read.toLong())
                     }
                     output.flush()
                 }
@@ -1006,7 +1095,7 @@ class MainActivity : ComponentActivity(),
             val snapshot = uiState.value
             val savedTrack = repository.saveTempAudioToStorage(
                 tempFile = tempFile,
-                requestedFileName = suggestedFileName,
+                requestedFileName = activeFileName,
                 mimeType = resolvedMime,
                 titleHint = snapshot.currentTrackTitle,
                 artistHint = snapshot.currentTrackArtist,
@@ -1017,12 +1106,15 @@ class MainActivity : ComponentActivity(),
                 showMessage(getString(R.string.download_saved_storage, savedTrack.title))
             } else {
                 downloadQueueManager.markFailed(queueId, "invalid_audio")
-                showMessage(getString(R.string.download_failed_named, suggestedFileName))
+                showMessage(getString(R.string.download_failed_named, activeFileName))
             }
+        } catch (ce: CancellationException) {
+            tempFile?.delete()
+            throw ce
         } catch (_: Exception) {
             tempFile?.delete()
             downloadQueueManager.markFailed(queueId, "network_error")
-            showMessage(getString(R.string.download_failed_named, suggestedFileName))
+            showMessage(getString(R.string.download_failed_named, activeFileName))
         } finally {
             conn?.disconnect()
         }
@@ -1243,6 +1335,35 @@ class MainActivity : ComponentActivity(),
             mimeType = mimeType,
             isAudio = isAudio,
         )
+    }
+
+    override fun onInternalDownloadRequested(
+        url: String,
+        fileName: String,
+        mimeType: String?,
+        userAgent: String?,
+        contentDisposition: String?,
+        contentLength: Long,
+        refererUrl: String,
+        isAudio: Boolean,
+    ): Boolean {
+        if (!url.startsWith("https://", ignoreCase = true)) {
+            showMessage(getString(R.string.download_failed))
+            return true
+        }
+        if (isAudio) ensureLegacyStorageWritePermission()
+        val ua = userAgent?.takeIf { it.isNotBlank() }
+            ?: if (::musicWebView.isInitialized) musicWebView.settings.userAgentString else ""
+        startInternalAudioDownload(
+            url = url,
+            suggestedFileName = fileName,
+            mimeType = mimeType,
+            userAgent = ua,
+            contentDispositionHint = contentDisposition,
+            contentLengthHint = contentLength,
+            refererUrl = refererUrl,
+        )
+        return true
     }
 
     override fun onPageFinished(tab: AppTab, view: WebView) {
