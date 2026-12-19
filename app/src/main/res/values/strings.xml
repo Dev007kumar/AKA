@@ -41,6 +41,7 @@
     <string name="action_remove">Remove</string>
     <string name="action_scan_downloads">Scan Downloads</string>
     <string name="action_more_options">More options</string>
+    <string name="action_menu">Menu</string>
 
     <string name="offline_title">No Connection</string>
     <string name="offline_subtitle">We couldn\'t reach this page. Check your internet connection and try again.</string>

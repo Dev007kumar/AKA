@@ -43,6 +43,7 @@ import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
@@ -110,6 +111,8 @@ data class MainUiState(
     val currentTrackArtist: String = "",
     val currentTrackAlbum: String = "",
     val isCurrentWebTrackFavorited: Boolean = false,
+    val hasMusicDrawer: Boolean = false,
+    val isMusicDrawerOpen: Boolean = false,
     val sleepTimerRemainingSeconds: Int? = null,
     val offlineTracks: List<LocalTrack> = emptyList(),
     val downloadItems: List<DownloadQueueItem> = emptyList(),
@@ -126,6 +129,7 @@ fun StreamHubScreen(
     onReloadActive: () -> Unit,
     onHomeActive: () -> Unit,
     onRetryActive: () -> Unit,
+    onToggleMusicSidebar: () -> Unit,
     onEnterPip: () -> Unit,
     onSetSleepTimer: (Int) -> Unit,
     onCancelSleepTimer: () -> Unit,
@@ -265,6 +269,7 @@ fun StreamHubScreen(
                             selectedTab = uiState.selectedTab,
                             progress = activeProgress,
                             hasNavRail = useNavigationRail,
+                            hasMusicDrawer = uiState.hasMusicDrawer,
                             isMusicPlaying = uiState.isMusicPlaying,
                             isOfflinePlaying = uiState.offlinePlayer.isPlaying,
                             isMovieVideoPlaying = uiState.isMovieVideoPlaying,
@@ -272,6 +277,7 @@ fun StreamHubScreen(
                             sleepTimerRemainingSeconds = uiState.sleepTimerRemainingSeconds,
                             onReload = onReloadActive,
                             onHome = onHomeActive,
+                            onToggleMusicSidebar = onToggleMusicSidebar,
                             onOpenSleepTimer = { showSleepTimerDialog = true },
                             onToggleFavoriteWebTrack = onToggleFavoriteWebTrack,
                             onDownloadCurrentSong = onDownloadCurrentSong,
@@ -506,6 +512,7 @@ private fun StreamHubTopBar(
     selectedTab: AppTab,
     progress: Int,
     hasNavRail: Boolean,
+    hasMusicDrawer: Boolean,
     isMusicPlaying: Boolean,
     isOfflinePlaying: Boolean,
     isMovieVideoPlaying: Boolean,
@@ -513,6 +520,7 @@ private fun StreamHubTopBar(
     sleepTimerRemainingSeconds: Int?,
     onReload: () -> Unit,
     onHome: () -> Unit,
+    onToggleMusicSidebar: () -> Unit,
     onOpenSleepTimer: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
     onDownloadCurrentSong: () -> Unit,
@@ -541,28 +549,47 @@ private fun StreamHubTopBar(
                 val isVeryCompact = maxWidth < 360.dp
                 val hideSubtitle = maxWidth < 400.dp
                 val collapseMusicSecondary = selectedTab == AppTab.MUSIC && isVeryCompact
+                val showMusicDrawerButton = selectedTab == AppTab.MUSIC && hasMusicDrawer
 
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .height(52.dp)
-                        .padding(start = if (isVeryCompact) 12.dp else 16.dp, end = 4.dp),
+                        .padding(
+                            start = if (showMusicDrawerButton) 4.dp else if (isVeryCompact) 12.dp else 16.dp,
+                            end = 4.dp,
+                        ),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Box(
-                        modifier = Modifier
-                            .size(10.dp)
-                            .clip(CircleShape)
-                            .background(
-                                when {
-                                    selectedTab == AppTab.MUSIC && isMusicPlaying -> MaterialTheme.colorScheme.secondary
-                                    selectedTab == AppTab.OFFLINE && isOfflinePlaying -> MaterialTheme.colorScheme.secondary
-                                    selectedTab == AppTab.MOVIES && isMovieVideoPlaying -> MaterialTheme.colorScheme.primary
-                                    else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-                                },
-                            ),
-                    )
-                    Spacer(modifier = Modifier.width(10.dp))
+                    if (showMusicDrawerButton) {
+                        IconButton(
+                            onClick = onToggleMusicSidebar,
+                            modifier = Modifier.testTag("music_sidebar_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Menu,
+                                contentDescription = stringResource(R.string.action_menu),
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(2.dp))
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .size(10.dp)
+                                .clip(CircleShape)
+                                .background(
+                                    when {
+                                        selectedTab == AppTab.MUSIC && isMusicPlaying -> MaterialTheme.colorScheme.secondary
+                                        selectedTab == AppTab.OFFLINE && isOfflinePlaying -> MaterialTheme.colorScheme.secondary
+                                        selectedTab == AppTab.MOVIES && isMovieVideoPlaying -> MaterialTheme.colorScheme.primary
+                                        else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                                    },
+                                ),
+                        )
+                        Spacer(modifier = Modifier.width(10.dp))
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = stringResource(selectedTab.titleRes),

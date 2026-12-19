@@ -288,6 +288,14 @@ class MainActivity : ComponentActivity(),
             mediaService?.updatePosition(positionMs, durationMs)
         }
 
+        override fun onMusicSidebarAvailabilityChanged(available: Boolean) {
+            uiState.update { it.copy(hasMusicDrawer = available) }
+        }
+
+        override fun onMusicSidebarOpenChanged(isOpen: Boolean) {
+            uiState.update { it.copy(isMusicDrawerOpen = isOpen) }
+        }
+
         override fun onBeginBlobDownload(
             downloadId: String,
             fileName: String,
@@ -466,6 +474,7 @@ class MainActivity : ComponentActivity(),
                     onReloadActive = ::reloadActiveTab,
                     onHomeActive = ::goHomeActiveTab,
                     onRetryActive = ::retryActiveTab,
+                    onToggleMusicSidebar = { WebBridge.toggleMusicSidebar(musicWebView) },
                     onEnterPip = ::enterVideoPipIfPossible,
                     onSetSleepTimer = ::startSleepTimer,
                     onCancelSleepTimer = ::cancelSleepTimer,
@@ -774,6 +783,10 @@ class MainActivity : ComponentActivity(),
                         return
                     }
                     val tab = uiState.value.selectedTab
+                    if (tab == AppTab.MUSIC && uiState.value.isMusicDrawerOpen) {
+                        WebBridge.closeMusicSidebar(musicWebView)
+                        return
+                    }
                     if (tab.isWebTab) {
                         val current = activeWebView()
                         if (current.canGoBack()) {

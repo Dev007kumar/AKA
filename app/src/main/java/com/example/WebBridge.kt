@@ -26,6 +26,8 @@ class WebBridge(
         fun onFailBlobDownload(downloadId: String, reason: String) {}
         fun onDirectAudioDownloadRequested(url: String, fileName: String, mimeType: String) {}
         fun onDownloadUnavailable(reason: String) {}
+        fun onMusicSidebarAvailabilityChanged(available: Boolean) {}
+        fun onMusicSidebarOpenChanged(isOpen: Boolean) {}
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -128,6 +130,14 @@ class WebBridge(
         }
     }
 
+    @JavascriptInterface
+    fun onSidebarState(available: Boolean, isOpen: Boolean) {
+        mainHandler.post {
+            listener.onMusicSidebarAvailabilityChanged(available)
+            listener.onMusicSidebarOpenChanged(isOpen)
+        }
+    }
+
     companion object {
         const val MUSIC_INTERFACE_NAME = "AndroidMediaBridge"
         const val MOVIES_INTERFACE_NAME = "AndroidVideoBridge"
@@ -159,6 +169,14 @@ class WebBridge(
 
         fun requestDownloadCurrentSong(webView: WebView?) {
             evaluate(webView, "window.__streamhub && window.__streamhub.downloadCurrentSong();")
+        }
+
+        fun toggleMusicSidebar(webView: WebView?) {
+            evaluate(webView, "window.__streamhub && window.__streamhub.toggleSidebar();")
+        }
+
+        fun closeMusicSidebar(webView: WebView?) {
+            evaluate(webView, "window.__streamhub && window.__streamhub.closeSidebar();")
         }
 
         fun handleBrowserDownloadUrl(webView: WebView?, url: String, suggestedName: String?) {
@@ -769,21 +787,407 @@ class WebBridge(
                     handleExternalDownload: function(url, suggestedName) {
                         return handleDownloadHref(url, suggestedName || "", true);
                     },
+                    toggleSidebar: function() {
+                        toggleMobileSidebar();
+                    },
+                    closeSidebar: function() {
+                        setMobileSidebarOpen(false);
+                    },
                     syncNow: function() {
                         scanMedia();
                         readMetadata();
                         safePostState(anyMediaPlaying());
+                        applyMobileLayoutFix();
                     }
                 };
+
+                // ---- Mobile-responsive Music layout & collapsible sidebar drawer ----
+                var MOBILE_BREAKPOINT = 768;
+                var lastSidebarAvail = null;
+                var lastSidebarOpen = null;
+                var mobileFixTimer = null;
+                var detectedSidebarEl = null;
+
+                function ensureMobileViewportMeta() {
+                    try {
+                        var head = document.head || document.getElementsByTagName("head")[0];
+                        if (!head) return;
+                        var vp = document.querySelector('meta[name="viewport"]');
+                        var desired = "width=device-width, initial-scale=1.0, maximum-scale=5.0, viewport-fit=cover";
+                        if (!vp) {
+                            vp = document.createElement("meta");
+                            vp.setAttribute("name", "viewport");
+                            vp.setAttribute("content", desired);
+                            head.appendChild(vp);
+                        } else {
+                            var cur = (vp.getAttribute("content") || "").toLowerCase();
+                            if (cur.indexOf("width=device-width") < 0) {
+                                vp.setAttribute("content", desired);
+                            }
+                        }
+                    } catch (e) {}
+                }
+
+                function ensureMobileCss() {
+                    try {
+                        if (document.getElementById("streamhub-mobile-layout-css")) return;
+                        var head = document.head || document.documentElement;
+                        if (!head) return;
+                        var style = document.createElement("style");
+                        style.id = "streamhub-mobile-layout-css";
+                        style.textContent = [
+                            "html.sh-mobile-drawer-enabled, html.sh-mobile-drawer-enabled body {",
+                            "  max-width: 100vw !important;",
+                            "  overflow-x: hidden !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-shell='1'] {",
+                            "  display: block !important;",
+                            "  grid-template-columns: 1fr !important;",
+                            "  position: relative !important;",
+                            "  width: 100% !important;",
+                            "  max-width: 100vw !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-main='1'] {",
+                            "  margin-left: 0 !important;",
+                            "  width: 100% !important;",
+                            "  max-width: 100vw !important;",
+                            "  min-width: 0 !important;",
+                            "  box-sizing: border-box !important;",
+                            "  overflow-x: hidden;",
+                            "  overflow-x: clip !important;",
+                            "  flex: 1 1 100% !important;",
+                            "  grid-column: 1 / -1 !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-main='1'] * {",
+                            "  box-sizing: border-box !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-main='1'] input[type='search'],",
+                            "html.sh-mobile-drawer-enabled [data-sh-main='1'] input[type='text'],",
+                            "html.sh-mobile-drawer-enabled [data-sh-main='1'] input:not([type]) {",
+                            "  min-width: 0 !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-wrap='1'] {",
+                            "  flex-wrap: wrap !important;",
+                            "  row-gap: 8px !important;",
+                            "  column-gap: 8px !important;",
+                            "  max-width: 100% !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-scroll-x='1'] {",
+                            "  overflow-x: auto !important;",
+                            "  max-width: 100% !important;",
+                            "  -webkit-overflow-scrolling: touch !important;",
+                            "  scrollbar-width: none !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-scroll-x='1']::-webkit-scrollbar {",
+                            "  display: none !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-sidebar='1'] {",
+                            "  position: fixed !important;",
+                            "  top: 0 !important;",
+                            "  bottom: 0 !important;",
+                            "  left: 0 !important;",
+                            "  width: min(280px, 82vw) !important;",
+                            "  max-width: 82vw !important;",
+                            "  min-width: 0 !important;",
+                            "  height: 100vh !important;",
+                            "  height: 100dvh !important;",
+                            "  z-index: 9999 !important;",
+                            "  transform: translateX(-108%) !important;",
+                            "  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1) !important;",
+                            "  overflow-y: auto !important;",
+                            "  overflow-x: hidden !important;",
+                            "  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65) !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-sidebar='1'][data-sh-bg-fallback='1'] {",
+                            "  background-color: #16161d !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled.sh-drawer-open [data-sh-sidebar='1'] {",
+                            "  transform: translateX(0) !important;",
+                            "}",
+                            "#sh-drawer-backdrop {",
+                            "  position: fixed !important;",
+                            "  inset: 0 !important;",
+                            "  background: rgba(0, 0, 0, 0.58) !important;",
+                            "  z-index: 9998 !important;",
+                            "  opacity: 0 !important;",
+                            "  pointer-events: none !important;",
+                            "  transition: opacity 0.2s ease !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled.sh-drawer-open #sh-drawer-backdrop {",
+                            "  opacity: 1 !important;",
+                            "  pointer-events: auto !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled.sh-drawer-open body {",
+                            "  overflow: hidden !important;",
+                            "}"
+                        ].join("\n");
+                        head.appendChild(style);
+                    } catch (e) {}
+                }
+
+                function ensureBackdrop() {
+                    var bd = document.getElementById("sh-drawer-backdrop");
+                    if (!bd && document.body) {
+                        bd = document.createElement("div");
+                        bd.id = "sh-drawer-backdrop";
+                        bd.addEventListener("click", function() {
+                            setMobileSidebarOpen(false);
+                        });
+                        document.body.appendChild(bd);
+                    }
+                    return bd;
+                }
+
+                function postSidebarState(available, isOpen) {
+                    if (!window.AndroidMediaBridge || !window.AndroidMediaBridge.onSidebarState) return;
+                    if (lastSidebarAvail === available && lastSidebarOpen === isOpen) return;
+                    lastSidebarAvail = available;
+                    lastSidebarOpen = isOpen;
+                    try {
+                        window.AndroidMediaBridge.onSidebarState(!!available, !!isOpen);
+                    } catch (e) {}
+                }
+
+                function setMobileSidebarOpen(open) {
+                    var html = document.documentElement;
+                    if (!html) return;
+                    var hasDrawer = html.classList.contains("sh-mobile-drawer-enabled");
+                    var nextOpen = !!(open && hasDrawer);
+                    if (nextOpen) {
+                        html.classList.add("sh-drawer-open");
+                    } else {
+                        html.classList.remove("sh-drawer-open");
+                    }
+                    postSidebarState(hasDrawer, nextOpen);
+                }
+
+                function toggleMobileSidebar() {
+                    var html = document.documentElement;
+                    if (!html || !html.classList.contains("sh-mobile-drawer-enabled")) return;
+                    var isOpen = html.classList.contains("sh-drawer-open");
+                    setMobileSidebarOpen(!isOpen);
+                }
+
+                function hasNavKeywords(el) {
+                    var txt = (el.textContent || "").toLowerCase();
+                    if (txt.length < 15) return false;
+                    var keywords = ["home", "charts", "radio", "library", "playlists", "settings", "storefront", "albums", "artists", "songs", "wrapper", "browse", "new"];
+                    var hits = 0;
+                    for (var i = 0; i < keywords.length; i++) {
+                        if (txt.indexOf(keywords[i]) >= 0) hits++;
+                    }
+                    return hits >= 2;
+                }
+
+                function isLeftRailCandidate(el, vw, vh) {
+                    if (!el || el === document.body || el === document.documentElement) return false;
+                    if (el.id === "sh-drawer-backdrop") return false;
+                    var rect = el.getBoundingClientRect();
+                    if (rect.width < 95 || rect.width > vw * 0.62) return false;
+                    if (rect.height < vh * 0.55) return false;
+                    if (rect.left > 32 || rect.top > 100) return false;
+                    var cs = getComputedStyle(el);
+                    if (cs.display === "none" || cs.visibility === "hidden") return false;
+                    return hasNavKeywords(el);
+                }
+
+                function findSidebarElement() {
+                    var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                    var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                    if (vw <= 0 || vh <= 0) return null;
+
+                    if (detectedSidebarEl && document.body && document.body.contains(detectedSidebarEl)) {
+                        return detectedSidebarEl;
+                    }
+
+                    var matched = null;
+                    var selectorList = "aside, nav, [class*='sidebar' i], [class*='sidenav' i], [data-testid*='sidebar' i]";
+                    var candidates = document.querySelectorAll(selectorList);
+                    for (var i = 0; i < candidates.length; i++) {
+                        if (isLeftRailCandidate(candidates[i], vw, vh)) {
+                            matched = candidates[i];
+                            break;
+                        }
+                    }
+
+                    if (!matched) {
+                        var shells = document.querySelectorAll("body > div, #app > div, #root > div, #__next > div");
+                        for (var s = 0; s < shells.length; s++) {
+                            var kids = shells[s].children;
+                            if (kids && kids.length >= 2 && isLeftRailCandidate(kids[0], vw, vh)) {
+                                matched = kids[0];
+                                break;
+                            }
+                        }
+                    }
+
+                    if (!matched) return null;
+
+                    // Climb up to the outermost rail container (logo + nav + footer settings)
+                    while (
+                        matched.parentElement &&
+                        matched.parentElement !== document.body &&
+                        matched.parentElement.children.length === 1 &&
+                        matched.parentElement.parentElement &&
+                        matched.parentElement.parentElement !== document.body
+                    ) {
+                        matched = matched.parentElement;
+                    }
+                    while (
+                        matched.parentElement &&
+                        matched.parentElement !== document.body &&
+                        matched.parentElement.parentElement &&
+                        matched.parentElement.parentElement !== document.body
+                    ) {
+                        var p = matched.parentElement;
+                        var pr = p.getBoundingClientRect();
+                        if (pr.width <= vw * 0.62 && pr.height >= vh * 0.55 && pr.left <= 32 && p.parentElement.children.length >= 2) {
+                            matched = p;
+                        } else {
+                            break;
+                        }
+                    }
+
+                    return matched;
+                }
+
+                function attachSidebarAutoClose(sidebar) {
+                    if (!sidebar || sidebar.__shCloseBound) return;
+                    sidebar.__shCloseBound = true;
+                    sidebar.addEventListener("click", function(ev) {
+                        var html = document.documentElement;
+                        if (!html || !html.classList.contains("sh-drawer-open")) return;
+                        var el = ev.target;
+                        while (el && el !== sidebar) {
+                            var tag = (el.tagName || "").toUpperCase();
+                            if (tag === "SELECT" || tag === "INPUT" || tag === "TEXTAREA" || tag === "OPTION" || tag === "LABEL") {
+                                return;
+                            }
+                            if (tag === "A" || tag === "BUTTON" || el.getAttribute("role") === "link" || el.getAttribute("role") === "menuitem") {
+                                // Keep drawer open when toggling inline dropdowns/accordions/settings pickers inside sidebar
+                                var hasPopup = el.getAttribute("aria-haspopup") || el.getAttribute("aria-expanded");
+                                if (hasPopup !== null) return;
+                                setTimeout(function() {
+                                    setMobileSidebarOpen(false);
+                                }, 140);
+                                return;
+                            }
+                            el = el.parentElement;
+                        }
+                    }, false);
+                }
+
+                function fixMainOverflows(mainEl) {
+                    if (!mainEl) return;
+                    var rows = mainEl.querySelectorAll("div, header, section, form");
+                    var maxChecked = Math.min(rows.length, 160);
+                    for (var i = 0; i < maxChecked; i++) {
+                        var row = rows[i];
+                        if (row.getAttribute("data-sh-wrap") || row.getAttribute("data-sh-scroll-x")) continue;
+                        var cs = getComputedStyle(row);
+                        if (cs.display !== "flex" && cs.display !== "inline-flex") continue;
+                        if (cs.flexDirection && cs.flexDirection.indexOf("column") === 0) continue;
+                        if (row.clientWidth < 120 || row.scrollWidth <= row.clientWidth + 1) continue;
+                        var hasHeading = !!row.querySelector("h1, h2, h3, h4");
+                        var childCount = row.children ? row.children.length : 0;
+                        if (hasHeading && childCount >= 2) {
+                            row.setAttribute("data-sh-wrap", "1");
+                        } else if (childCount >= 2 && row.scrollHeight <= 84) {
+                            row.setAttribute("data-sh-scroll-x", "1");
+                        }
+                    }
+                }
+
+                function clearMobileLayoutFix() {
+                    var html = document.documentElement;
+                    if (!html) return;
+                    html.classList.remove("sh-mobile-drawer-enabled");
+                    html.classList.remove("sh-drawer-open");
+                    postSidebarState(false, false);
+                }
+
+                function applyMobileLayoutFix() {
+                    try {
+                        ensureMobileViewportMeta();
+                        var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                        if (vw <= 0) return;
+
+                        if (vw >= MOBILE_BREAKPOINT) {
+                            clearMobileLayoutFix();
+                            return;
+                        }
+
+                        ensureMobileCss();
+                        var sidebar = findSidebarElement();
+                        if (!sidebar) {
+                            clearMobileLayoutFix();
+                            return;
+                        }
+
+                        detectedSidebarEl = sidebar;
+                        var sbStyle = getComputedStyle(sidebar);
+                        var bg = (sbStyle.backgroundColor || "").replace(/\s+/g, "");
+                        if (!bg || bg === "transparent" || bg === "rgba(0,0,0,0)") {
+                            var bodyBg = document.body ? (getComputedStyle(document.body).backgroundColor || "").replace(/\s+/g, "") : "";
+                            if (bodyBg && bodyBg !== "transparent" && bodyBg !== "rgba(0,0,0,0)") {
+                                sidebar.style.setProperty("background-color", getComputedStyle(document.body).backgroundColor, "important");
+                            } else {
+                                sidebar.setAttribute("data-sh-bg-fallback", "1");
+                            }
+                        }
+                        sidebar.setAttribute("data-sh-sidebar", "1");
+                        attachSidebarAutoClose(sidebar);
+
+                        var shell = sidebar.parentElement;
+                        if (shell && shell !== document.documentElement) {
+                            shell.setAttribute("data-sh-shell", "1");
+                            var kids = shell.children;
+                            for (var i = 0; i < kids.length; i++) {
+                                var kid = kids[i];
+                                if (kid === sidebar || kid.id === "sh-drawer-backdrop") continue;
+                                var tag = (kid.tagName || "").toUpperCase();
+                                if (tag === "SCRIPT" || tag === "STYLE") continue;
+                                kid.setAttribute("data-sh-main", "1");
+                                var padLeft = parseFloat(getComputedStyle(kid).paddingLeft) || 0;
+                                if (padLeft > 64) {
+                                    kid.style.setProperty("padding-left", "12px", "important");
+                                }
+                                fixMainOverflows(kid);
+                            }
+                        }
+
+                        ensureBackdrop();
+                        var html = document.documentElement;
+                        var wasEnabled = html.classList.contains("sh-mobile-drawer-enabled");
+                        html.classList.add("sh-mobile-drawer-enabled");
+                        var isOpen = html.classList.contains("sh-drawer-open");
+                        if (!wasEnabled) isOpen = false;
+                        postSidebarState(true, isOpen);
+                    } catch (e) {}
+                }
+
+                function scheduleMobileLayoutFix(delayMs) {
+                    if (mobileFixTimer) clearTimeout(mobileFixTimer);
+                    mobileFixTimer = setTimeout(applyMobileLayoutFix, delayMs || 220);
+                }
 
                 hookMediaSession();
                 scanMedia();
                 readMetadata();
+                applyMobileLayoutFix();
+                setTimeout(applyMobileLayoutFix, 250);
+                setTimeout(applyMobileLayoutFix, 750);
+                setTimeout(applyMobileLayoutFix, 1600);
+
+                window.addEventListener("resize", function() {
+                    scheduleMobileLayoutFix(120);
+                });
 
                 try {
                     var observer = new MutationObserver(function() {
                         scanMedia();
                         readMetadata();
+                        scheduleMobileLayoutFix(280);
                     });
                     observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
                 } catch (e) {}

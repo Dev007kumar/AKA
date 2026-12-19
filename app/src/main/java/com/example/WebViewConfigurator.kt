@@ -115,6 +115,7 @@ object WebViewConfigurator {
             setSupportZoom(true)
             builtInZoomControls = true
             displayZoomControls = false
+            textZoom = 100
             cacheMode = WebSettings.LOAD_DEFAULT
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                 safeBrowsingEnabled = true
