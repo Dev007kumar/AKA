@@ -21,7 +21,6 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import java.util.Locale
 
 /**
@@ -45,7 +44,7 @@ class BackgroundFriendlyWebView(
 
 /**
  * Centralizes WebView security settings, domain locking, downloads, fullscreen hooks,
- * pull-to-refresh integration, and state persistence for both StreamHub tabs.
+ * and state persistence for both StreamHub tabs.
  */
 object WebViewConfigurator {
 
@@ -84,7 +83,6 @@ object WebViewConfigurator {
         context: Context,
         webView: WebView,
         tab: AppTab,
-        swipeRefreshLayout: SwipeRefreshLayout?,
         bridge: WebBridge,
         callbacks: TabWebCallbacks,
     ) {
@@ -134,15 +132,6 @@ object WebViewConfigurator {
             webView.addJavascriptInterface(bridge, WebBridge.MUSIC_INTERFACE_NAME)
         } else {
             webView.addJavascriptInterface(bridge, WebBridge.MOVIES_INTERFACE_NAME)
-        }
-
-        // Pull-to-refresh only when WebView is scrolled to the very top
-        swipeRefreshLayout?.setOnChildScrollUpCallback { _, _ ->
-            webView.scrollY > 0
-        }
-        swipeRefreshLayout?.setOnRefreshListener {
-            callbacks.onPageError(tab, isError = false, failedUrl = null)
-            webView.reload()
         }
 
         // Catch every download request inside the app (internal downloader for songs, never handed to browser)
@@ -240,7 +229,6 @@ object WebViewConfigurator {
 
             override fun onPageFinished(view: WebView, url: String?) {
                 super.onPageFinished(view, url)
-                swipeRefreshLayout?.isRefreshing = false
                 if (tab == AppTab.MUSIC) {
                     WebBridge.injectMusicBridgeScript(view)
                 } else {
@@ -256,7 +244,6 @@ object WebViewConfigurator {
             ) {
                 super.onReceivedError(view, request, error)
                 if (request.isForMainFrame) {
-                    swipeRefreshLayout?.isRefreshing = false
                     callbacks.onPageError(
                         tab = tab,
                         isError = true,
@@ -272,7 +259,6 @@ object WebViewConfigurator {
             ) {
                 super.onReceivedHttpError(view, request, errorResponse)
                 if (request.isForMainFrame && errorResponse.statusCode >= 500) {
-                    swipeRefreshLayout?.isRefreshing = false
                     callbacks.onPageError(
                         tab = tab,
                         isError = true,
@@ -285,7 +271,6 @@ object WebViewConfigurator {
                 view: WebView,
                 detail: android.webkit.RenderProcessGoneDetail,
             ): Boolean {
-                swipeRefreshLayout?.isRefreshing = false
                 callbacks.onPageError(
                     tab = tab,
                     isError = true,
@@ -298,9 +283,6 @@ object WebViewConfigurator {
         webView.webChromeClient = object : WebChromeClient() {
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 callbacks.onProgressChanged(tab, newProgress)
-                if (newProgress >= 100) {
-                    swipeRefreshLayout?.isRefreshing = false
-                }
             }
 
             override fun onShowCustomView(view: View?, callback: CustomViewCallback?) {

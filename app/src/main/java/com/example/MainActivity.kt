@@ -13,6 +13,7 @@ import android.content.pm.ActivityInfo
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.media.AudioManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -45,7 +46,6 @@ import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.lifecycleScope
-import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
 import com.example.ui.theme.StreamHubTheme
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -69,8 +69,6 @@ class MainActivity : ComponentActivity(),
     private lateinit var repository: LocalMusicRepository
     private lateinit var downloadQueueManager: DownloadQueueManager
     private lateinit var webViewContainer: FrameLayout
-    private lateinit var musicSwipeLayout: SwipeRefreshLayout
-    private lateinit var moviesSwipeLayout: SwipeRefreshLayout
     private lateinit var musicWebView: BackgroundFriendlyWebView
     private lateinit var moviesWebView: BackgroundFriendlyWebView
     private lateinit var fullscreenContainer: FrameLayout
@@ -425,6 +423,7 @@ class MainActivity : ComponentActivity(),
         installSplashScreen()
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
+        volumeControlStream = AudioManager.STREAM_MUSIC
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         repository = LocalMusicRepository(this)
@@ -635,28 +634,25 @@ class MainActivity : ComponentActivity(),
         }
 
         musicWebView = BackgroundFriendlyWebView(this, keepAliveInBackground = false).apply {
-            layoutParams = ViewGroup.LayoutParams(
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
             setLayerType(View.LAYER_TYPE_NONE, null)
         }
-        musicSwipeLayout = createSwipeWrapper(musicWebView)
 
         moviesWebView = BackgroundFriendlyWebView(this, keepAliveInBackground = false).apply {
-            layoutParams = ViewGroup.LayoutParams(
+            layoutParams = FrameLayout.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
             setLayerType(View.LAYER_TYPE_NONE, null)
         }
-        moviesSwipeLayout = createSwipeWrapper(moviesWebView)
 
         WebViewConfigurator.configure(
             context = this,
             webView = musicWebView,
             tab = AppTab.MUSIC,
-            swipeRefreshLayout = musicSwipeLayout,
             bridge = WebBridge(musicBridgeListener),
             callbacks = this,
         )
@@ -664,13 +660,12 @@ class MainActivity : ComponentActivity(),
             context = this,
             webView = moviesWebView,
             tab = AppTab.MOVIES,
-            swipeRefreshLayout = moviesSwipeLayout,
             bridge = WebBridge(moviesBridgeListener),
             callbacks = this,
         )
 
-        webViewContainer.addView(musicSwipeLayout)
-        webViewContainer.addView(moviesSwipeLayout)
+        webViewContainer.addView(musicWebView)
+        webViewContainer.addView(moviesWebView)
 
         val musicRestored = WebViewConfigurator.restoreState(
             musicWebView,
@@ -688,20 +683,6 @@ class MainActivity : ComponentActivity(),
         )
         if (!moviesRestored) {
             moviesWebView.loadUrl(AppTab.MOVIES.url)
-        }
-    }
-
-    private fun createSwipeWrapper(webView: WebView): SwipeRefreshLayout {
-        return SwipeRefreshLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                ViewGroup.LayoutParams.MATCH_PARENT,
-                ViewGroup.LayoutParams.MATCH_PARENT,
-            )
-            setColorSchemeColors(
-                ContextCompat.getColor(context, R.color.brand_primary),
-                ContextCompat.getColor(context, R.color.brand_secondary),
-            )
-            addView(webView)
         }
     }
 
@@ -729,8 +710,8 @@ class MainActivity : ComponentActivity(),
     }
 
     private fun applyTabVisibility(tab: AppTab) {
-        musicSwipeLayout.visibility = if (tab == AppTab.MUSIC) View.VISIBLE else View.GONE
-        moviesSwipeLayout.visibility = if (tab == AppTab.MOVIES) View.VISIBLE else View.GONE
+        musicWebView.visibility = if (tab == AppTab.MUSIC) View.VISIBLE else View.GONE
+        moviesWebView.visibility = if (tab == AppTab.MOVIES) View.VISIBLE else View.GONE
 
         if (tab == AppTab.MOVIES) {
             moviesWebView.onResume()

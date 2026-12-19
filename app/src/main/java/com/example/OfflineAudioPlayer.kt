@@ -1,16 +1,26 @@
 package com.example
 
 import android.content.Context
+import android.media.AudioManager
 import android.media.audiofx.Equalizer
 import android.net.Uri
 import android.util.Log
+import androidx.annotation.OptIn
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
 import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
+import androidx.media3.common.Tracks
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
+import androidx.media3.extractor.DefaultExtractorsFactory
+import kotlin.math.abs
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -53,16 +63,41 @@ class OfflineAudioPlayer(
     private val _state = MutableStateFlow(OfflinePlayerState())
     val state: StateFlow<OfflinePlayerState> = _state.asStateFlow()
 
+    @OptIn(UnstableApi::class)
     private fun ensurePlayer(): ExoPlayer {
         exoPlayer?.let { return it }
+        // Prefer bundled FFmpeg audio decoder so ALAC, E-AC-3 (Dolby Atmos), AC-3, FLAC,
+        // 24-bit/192kHz lossless, and HE-AAC decode reliably into universal 16-bit PCM
+        // instead of failing or outputting silence on OEM/emulator hardware decoders.
+        val renderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildAudioSink(
+                context: Context,
+                enableFloatOutput: Boolean,
+                enableAudioTrackPlaybackParams: Boolean,
+            ): AudioSink {
+                return DefaultAudioSink.Builder(context)
+                    .setEnableFloatOutput(false)
+                    .setEnableAudioTrackPlaybackParams(false)
+                    .build()
+            }
+        }
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_PREFER)
+            .setEnableDecoderFallback(true)
+
+        val extractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+
         val attrs = AudioAttributes.Builder()
             .setUsage(C.USAGE_MEDIA)
             .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
             .build()
-        return ExoPlayer.Builder(context)
+        return ExoPlayer.Builder(context, renderersFactory)
+            .setMediaSourceFactory(DefaultMediaSourceFactory(context, extractorsFactory))
             .setAudioAttributes(attrs, /* handleAudioFocus = */ false)
+            .setWakeMode(C.WAKE_MODE_LOCAL)
             .build()
             .apply {
+                volume = 1.0f
                 addListener(playerListener)
                 exoPlayer = this
             }
@@ -87,10 +122,25 @@ class OfflineAudioPlayer(
                         )
                     }
                     val sessionId = player.audioSessionId
-                    if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0 && sessionId != lastAudioSessionId) {
+                    if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
                         lastAudioSessionId = sessionId
-                        attachEqualizer(sessionId)
+                        if (savedEqEnabled) {
+                            if (equalizer == null) attachEqualizer(sessionId)
+                        } else {
+                            // Keep audio output un-processed unless the user explicitly enables Equalizer.
+                            releaseEqualizer()
+                            _state.update { s ->
+                                s.copy(
+                                    equalizer = s.equalizer.copy(
+                                        isAvailable = true,
+                                        isEnabled = false,
+                                        activePreset = savedEqPreset,
+                                    ),
+                                )
+                            }
+                        }
                     }
+                    logAudioDiagnostics(player)
                 }
                 Player.STATE_ENDED -> {
                     handleTrackCompletion()
@@ -98,6 +148,28 @@ class OfflineAudioPlayer(
                 Player.STATE_IDLE -> {
                     _state.update { it.copy(isBuffering = false) }
                 }
+            }
+        }
+
+        override fun onTracksChanged(tracks: Tracks) {
+            if (tracks.groups.isEmpty()) return
+            val hasSelectedAudio = tracks.isTypeSelected(C.TRACK_TYPE_AUDIO)
+            val audioSummary = tracks.groups
+                .filter { it.type == C.TRACK_TYPE_AUDIO }
+                .flatMap { group ->
+                    (0 until group.length).map { i ->
+                        val fmt = group.getTrackFormat(i)
+                        "mime=${fmt.sampleMimeType},ch=${fmt.channelCount},sr=${fmt.sampleRate},supported=${group.isTrackSupported(i)}"
+                    }
+                }
+                .joinToString("; ")
+            Log.d("OfflineAudioPlayer", "Tracks changed hasSelectedAudio=$hasSelectedAudio [$audioSummary]")
+            if (!hasSelectedAudio) {
+                val track = _state.value.currentTrack
+                val msg = context.getString(R.string.offline_playback_error, track?.title ?: "track")
+                _state.update { it.copy(isBuffering = false, isPlaying = false, errorMessage = msg) }
+                listener.onOfflinePlaybackStateChanged(false)
+                listener.onOfflineError(msg)
             }
         }
 
@@ -273,17 +345,29 @@ class OfflineAudioPlayer(
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.0f)
         _state.update { it.copy(playbackSpeed = clamped) }
-        exoPlayer?.playbackParameters = PlaybackParameters(clamped)
+        exoPlayer?.playbackParameters = if (abs(clamped - 1.0f) < 0.01f) {
+            PlaybackParameters.DEFAULT
+        } else {
+            PlaybackParameters(clamped, 1.0f)
+        }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
         savedEqEnabled = enabled
-        try {
-            equalizer?.enabled = enabled
-        } catch (_: Exception) {
-            // Ignore on unsupported audio HALs
+        if (enabled) {
+            val sessionId = exoPlayer?.audioSessionId
+                ?.takeIf { it != C.AUDIO_SESSION_ID_UNSET && it > 0 }
+                ?: lastAudioSessionId
+            if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0) {
+                attachEqualizer(sessionId)
+            } else {
+                _state.update { it.copy(equalizer = it.equalizer.copy(isEnabled = true)) }
+            }
+        } else {
+            // Release Equalizer effect completely so audio bypasses AudioFlinger effect chains
+            releaseEqualizer()
+            _state.update { it.copy(equalizer = it.equalizer.copy(isEnabled = false)) }
         }
-        _state.update { it.copy(equalizer = it.equalizer.copy(isEnabled = enabled)) }
     }
 
     fun setEqualizerBandLevel(bandIndex: Int, levelMb: Int) {
@@ -425,10 +509,17 @@ class OfflineAudioPlayer(
         try {
             val player = ensurePlayer()
             val mediaItem = MediaItem.fromUri(Uri.parse(track.uriString))
+            player.volume = 1.0f
             player.setMediaItem(mediaItem)
-            player.playbackParameters = PlaybackParameters(_state.value.playbackSpeed)
+            val speed = _state.value.playbackSpeed
+            player.playbackParameters = if (abs(speed - 1.0f) < 0.01f) {
+                PlaybackParameters.DEFAULT
+            } else {
+                PlaybackParameters(speed, 1.0f)
+            }
             player.prepare()
             player.playWhenReady = true
+            player.play()
             listener.onOfflineTrackStarted(track)
         } catch (e: Exception) {
             Log.w("OfflineAudioPlayer", "Failed to start track uri=${track.uriString}: ${e.message}")
@@ -436,6 +527,21 @@ class OfflineAudioPlayer(
             _state.update { it.copy(isBuffering = false, isPlaying = false, errorMessage = msg) }
             listener.onOfflinePlaybackStateChanged(false)
             listener.onOfflineError(msg)
+        }
+    }
+
+    private fun logAudioDiagnostics(player: ExoPlayer) {
+        try {
+            val am = context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+            val curVol = am?.getStreamVolume(AudioManager.STREAM_MUSIC) ?: -1
+            val maxVol = am?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: -1
+            Log.d(
+                "OfflineAudioPlayer",
+                "Ready uri=${_state.value.currentTrack?.uriString} vol=${player.volume} " +
+                    "streamMusic=$curVol/$maxVol session=${player.audioSessionId} eqEnabled=$savedEqEnabled",
+            )
+        } catch (_: Exception) {
+            // Ignore diagnostics error
         }
     }
 

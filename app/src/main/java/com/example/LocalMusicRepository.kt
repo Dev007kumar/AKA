@@ -17,6 +17,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import android.util.Log
 import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -65,7 +66,15 @@ class LocalMusicRepository(private val context: Context) {
         artistHint: String = "",
         albumHint: String = "",
     ): LocalTrack? = withContext(Dispatchers.IO) {
-        if (!tempFile.exists() || tempFile.length() <= 0L || looksLikeTextErrorPage(tempFile) || !hasPlayableAudioTrack(tempFile)) {
+        if (!tempFile.exists() || tempFile.length() <= 0L || looksLikeTextErrorPage(tempFile) ||
+            looksLikeEncryptedMp4(tempFile) || !hasPlayableAudioTrack(tempFile)
+        ) {
+            Log.w(
+                "LocalMusicRepository",
+                "Rejected downloaded file name=$requestedFileName size=${tempFile.length()} " +
+                    "textErr=${tempFile.exists() && looksLikeTextErrorPage(tempFile)} " +
+                    "enc=${tempFile.exists() && looksLikeEncryptedMp4(tempFile)}",
+            )
             tempFile.delete()
             return@withContext null
         }
@@ -924,21 +933,48 @@ class LocalMusicRepository(private val context: Context) {
                 extractor.setDataSource(file.absolutePath)
                 var hasAudio = false
                 for (i in 0 until extractor.trackCount) {
-                    val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                    val fmt = extractor.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME).orEmpty()
                     if (mime.startsWith("audio/")) {
+                        val sr = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else -1
+                        val ch = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else -1
+                        Log.d(
+                            "LocalMusicRepository",
+                            "Audio track file=${file.name} size=${file.length()} mime=$mime sr=$sr ch=$ch",
+                        )
                         hasAudio = true
                         break
                     }
                 }
                 hasAudio
-            } catch (_: Exception) {
-                false
+            } catch (e: Exception) {
+                Log.w("LocalMusicRepository", "MediaExtractor failed for ${file.name}: ${e.message}")
+                // Still allow FFmpeg-backed ExoPlayer to try decoding valid containers like ALAC/FLAC/EAC3
+                val ext = detectAudioExtensionFromMagicBytes(file)
+                ext != null && file.length() > 4096L
             } finally {
                 try {
                     extractor.release()
                 } catch (_: Exception) {
                     // Ignore
                 }
+            }
+        }
+
+        fun looksLikeEncryptedMp4(file: File): Boolean {
+            return try {
+                if (file.length() < 64L) return false
+                val scanSize = minOf(file.length(), 131_072L).toInt()
+                val buf = ByteArray(scanSize)
+                val read = FileInputStream(file).use { it.read(buf) }
+                if (read < 16) return false
+                val isFtyp = buf[4] == 'f'.code.toByte() && buf[5] == 't'.code.toByte() &&
+                    buf[6] == 'y'.code.toByte() && buf[7] == 'p'.code.toByte()
+                if (!isFtyp) return false
+                val ascii = String(buf, 0, read, Charsets.ISO_8859_1)
+                ascii.contains("enca") && ascii.contains("sinf")
+            } catch (_: Exception) {
+                false
             }
         }
 
