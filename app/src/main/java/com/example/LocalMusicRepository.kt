@@ -1,13 +1,17 @@
 package com.example
 
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.MediaMetadataRetriever
+import android.media.MediaScannerConnection
 import android.net.Uri
+import android.os.Build
 import android.os.Environment
+import android.provider.MediaStore
 import android.provider.OpenableColumns
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -17,14 +21,16 @@ import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.util.Locale
 import java.util.UUID
 
 /**
  * Local-only persistent store for downloaded/imported offline audio tracks and playlists.
- * Uses Android's Storage Access Framework (zero broad storage permissions) and the app's
- * own external Music directory for in-app downloads.
+ * Uses Android's Storage Access Framework (zero broad storage permissions), the app's
+ * own external Music directory, and MediaStore (API 29+) so downloaded songs are saved
+ * visibly to device storage (Music/StreamHub) AND play offline inside StreamHub.
  */
 class LocalMusicRepository(private val context: Context) {
 
@@ -42,6 +48,123 @@ class LocalMusicRepository(private val context: Context) {
     }
 
     /**
+     * Copies a completed temp audio file (e.g. from blob:/data: JS download) into both
+     * app-scoped Music storage (guaranteed offline playback) and public Music/StreamHub
+     * via MediaStore on Android 10+ (zero permissions required).
+     */
+    suspend fun saveTempAudioToStorage(
+        tempFile: File,
+        requestedFileName: String,
+        mimeType: String?,
+        titleHint: String = "",
+        artistHint: String = "",
+        albumHint: String = "",
+    ): LocalTrack? = withContext(Dispatchers.IO) {
+        if (!tempFile.exists() || tempFile.length() <= 0L || looksLikeTextErrorPage(tempFile)) {
+            tempFile.delete()
+            return@withContext null
+        }
+
+        val musicDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+            ?: File(context.filesDir, "music")
+        musicDir.mkdirs()
+
+        val ext = guessAudioExtension(requestedFileName, mimeType)
+        val safeName = sanitizeFileName(requestedFileName, ext)
+        var targetFile = File(musicDir, safeName)
+        if (targetFile.exists()) {
+            val stem = targetFile.nameWithoutExtension
+            targetFile = File(musicDir, "${stem}_${System.currentTimeMillis() % 100000}.$ext")
+        }
+
+        try {
+            tempFile.copyTo(targetFile, overwrite = true)
+        } catch (_: Exception) {
+            return@withContext null
+        } finally {
+            tempFile.delete()
+        }
+
+        // Also publish to user-visible Music/StreamHub folder on device storage
+        mirrorFileToPublicStorage(targetFile, mimeType ?: mimeForExtension(ext))
+
+        val uri = Uri.fromFile(targetFile)
+        val extracted = extractTrackFromUri(
+            uri = uri,
+            fallbackTitle = titleHint.ifBlank { targetFile.nameWithoutExtension },
+            isDownloaded = true,
+        )
+        val finalTrack = extracted.copy(
+            title = if (extracted.title == targetFile.nameWithoutExtension && titleHint.isNotBlank()) {
+                titleHint.trim()
+            } else {
+                extracted.title
+            },
+            artist = if (extracted.artist == "Unknown Artist" && artistHint.isNotBlank()) {
+                artistHint.trim()
+            } else {
+                extracted.artist
+            },
+            album = extracted.album.ifBlank { albumHint.trim() },
+        )
+
+        val current = _tracks.value.filterNot { it.uriString == finalTrack.uriString }
+        _tracks.value = listOf(finalTrack) + current
+        saveToDisk()
+        finalTrack
+    }
+
+    /**
+     * Mirrors a downloaded audio file into public Music/StreamHub via MediaStore (API 29+,
+     * zero storage permissions) or MediaScannerConnection on older devices.
+     */
+    fun mirrorFileToPublicStorage(file: File, mimeType: String?) {
+        if (!file.exists() || file.length() <= 0L) return
+        val resolvedMime = mimeType?.takeIf { it.startsWith("audio/") }
+            ?: mimeForExtension(file.extension.lowercase(Locale.ROOT))
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            try {
+                val resolver = context.contentResolver
+                val values = ContentValues().apply {
+                    put(MediaStore.Audio.Media.DISPLAY_NAME, file.name)
+                    put(MediaStore.Audio.Media.MIME_TYPE, resolvedMime)
+                    put(MediaStore.Audio.Media.RELATIVE_PATH, "${Environment.DIRECTORY_MUSIC}/StreamHub")
+                    put(MediaStore.Audio.Media.IS_MUSIC, 1)
+                    put(MediaStore.Audio.Media.IS_PENDING, 1)
+                }
+                val itemUri = resolver.insert(
+                    MediaStore.Audio.Media.getContentUri(MediaStore.VOLUME_EXTERNAL_PRIMARY),
+                    values,
+                ) ?: return
+
+                resolver.openOutputStream(itemUri)?.use { out ->
+                    FileInputStream(file).use { input ->
+                        input.copyTo(out)
+                    }
+                }
+
+                values.clear()
+                values.put(MediaStore.Audio.Media.IS_PENDING, 0)
+                resolver.update(itemUri, values, null, null)
+            } catch (_: Exception) {
+                // App-scoped file remains safely playable offline inside StreamHub
+            }
+        } else {
+            try {
+                MediaScannerConnection.scanFile(
+                    context,
+                    arrayOf(file.absolutePath),
+                    arrayOf(resolvedMime),
+                    null,
+                )
+            } catch (_: Exception) {
+                // Ignore scanner errors on legacy devices
+            }
+        }
+    }
+
+    /**
      * Scans the app's Downloads/Music directory for newly downloaded audio files
      * and merges them into the offline library without duplicates.
      */
@@ -54,7 +177,7 @@ class LocalMusicRepository(private val context: Context) {
         var addedCount = 0
 
         val files = musicDir.listFiles()
-            ?.filter { it.isFile && isAudioFileName(it.name) && it.length() > 0L }
+            ?.filter { it.isFile && isAudioFileName(it.name) && it.length() > 0L && !looksLikeTextErrorPage(it) }
             ?.sortedByDescending { it.lastModified() }
             .orEmpty()
 
@@ -71,11 +194,12 @@ class LocalMusicRepository(private val context: Context) {
             addedCount++
         }
 
-        // Prune downloaded file entries whose underlying files were deleted
+        // Prune downloaded file entries whose underlying files were deleted or are invalid error payloads
         val pruned = currentList.filter { track ->
             if (track.isDownloaded && track.uriString.startsWith("file://")) {
                 val path = Uri.parse(track.uriString).path
-                path != null && File(path).exists()
+                val file = path?.let { File(it) }
+                file != null && file.exists() && file.length() > 0L && !looksLikeTextErrorPage(file)
             } else {
                 true
             }
@@ -300,6 +424,175 @@ class LocalMusicRepository(private val context: Context) {
         saveToDisk()
     }
 
+    /**
+     * Updates user-editable song tags (title, artist, album) in the local library.
+     */
+    suspend fun updateTrackMetadata(
+        trackId: String,
+        title: String,
+        artist: String,
+        album: String,
+    ): LocalTrack? = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return@withContext null
+        val cleanArtist = artist.trim().ifBlank { "Unknown Artist" }
+        val cleanAlbum = album.trim()
+
+        var updated: LocalTrack? = null
+        _tracks.value = _tracks.value.map { t ->
+            if (t.id == trackId) {
+                t.copy(title = cleanTitle, artist = cleanArtist, album = cleanAlbum).also { updated = it }
+            } else {
+                t
+            }
+        }
+        if (updated != null) {
+            saveToDisk()
+        }
+        updated
+    }
+
+    /**
+     * Exports all playlists (including Favorites) and referenced track info as a portable JSON backup.
+     */
+    suspend fun exportPlaylistsToUri(uri: Uri): Int = withContext(Dispatchers.IO) {
+        val playlists = _playlists.value
+        val trackById = _tracks.value.associateBy { it.id }
+
+        val root = JSONObject().apply {
+            put("app", "StreamHub")
+            put("version", 1)
+            put("exportedAtMs", System.currentTimeMillis())
+
+            val plArray = JSONArray()
+            for (pl in playlists) {
+                val trackArray = JSONArray()
+                for (tid in pl.trackIds) {
+                    val t = trackById[tid] ?: continue
+                    trackArray.put(
+                        JSONObject().apply {
+                            put("title", t.title)
+                            put("artist", t.artist)
+                            put("album", t.album)
+                            put("uriString", t.uriString)
+                            put("durationMs", t.durationMs)
+                            put("isWebBookmark", t.isWebBookmark)
+                        },
+                    )
+                }
+                plArray.put(
+                    JSONObject().apply {
+                        put("name", pl.name)
+                        put("isFavorites", pl.isFavorites)
+                        put("tracks", trackArray)
+                    },
+                )
+            }
+            put("playlists", plArray)
+        }
+
+        context.contentResolver.openOutputStream(uri)?.use { out ->
+            out.write(root.toString(2).toByteArray(Charsets.UTF_8))
+        } ?: throw IllegalStateException("Unable to open output stream")
+
+        playlists.size
+    }
+
+    /**
+     * Imports playlists from a StreamHub JSON backup file, matching existing local tracks by
+     * URI or title+artist, and restoring web bookmarks without creating duplicates.
+     */
+    suspend fun importPlaylistsFromUri(uri: Uri): Int = withContext(Dispatchers.IO) {
+        val raw = context.contentResolver.openInputStream(uri)?.use { input ->
+            input.bufferedReader(Charsets.UTF_8).readText()
+        } ?: return@withContext -1
+
+        val root = try {
+            JSONObject(raw)
+        } catch (_: Exception) {
+            return@withContext -1
+        }
+        val plArray = root.optJSONArray("playlists") ?: return@withContext -1
+
+        val tracksMutable = _tracks.value.toMutableList()
+        val playlistsMutable = ensureFavoritesExists(_playlists.value).toMutableList()
+        var restoredCount = 0
+
+        for (i in 0 until plArray.length()) {
+            val plObj = plArray.optJSONObject(i) ?: continue
+            val plName = plObj.optString("name").trim().ifBlank { continue }
+            val isFav = plObj.optBoolean("isFavorites", false)
+            val entries = plObj.optJSONArray("tracks") ?: JSONArray()
+
+            val resolvedIds = mutableListOf<String>()
+            for (j in 0 until entries.length()) {
+                val tObj = entries.optJSONObject(j) ?: continue
+                val title = tObj.optString("title").trim()
+                val artist = tObj.optString("artist").trim().ifBlank { "Unknown Artist" }
+                val album = tObj.optString("album").trim()
+                val uriStr = tObj.optString("uriString").trim()
+                val duration = tObj.optLong("durationMs", 0L)
+                val isWeb = tObj.optBoolean("isWebBookmark", false)
+                if (title.isBlank()) continue
+
+                val match = tracksMutable.firstOrNull { existing ->
+                    (uriStr.isNotBlank() && existing.uriString == uriStr) ||
+                        (existing.title.equals(title, ignoreCase = true) &&
+                            existing.artist.equals(artist, ignoreCase = true))
+                }
+                if (match != null) {
+                    resolvedIds.add(match.id)
+                } else if (isWeb) {
+                    val created = LocalTrack(
+                        id = "web_${UUID.randomUUID()}",
+                        title = title,
+                        artist = artist,
+                        album = album,
+                        uriString = uriStr.ifBlank { AppTab.MUSIC.url },
+                        durationMs = duration,
+                        isWebBookmark = true,
+                    )
+                    tracksMutable.add(0, created)
+                    resolvedIds.add(created.id)
+                }
+            }
+
+            if (isFav) {
+                val idx = playlistsMutable.indexOfFirst { it.isFavorites }
+                if (idx >= 0) {
+                    val existing = playlistsMutable[idx]
+                    val merged = LinkedHashSet(existing.trackIds).apply { addAll(resolvedIds) }
+                    playlistsMutable[idx] = existing.copy(trackIds = merged.toList())
+                    restoredCount++
+                }
+            } else {
+                val existingIdx = playlistsMutable.indexOfFirst {
+                    !it.isFavorites && it.name.equals(plName, ignoreCase = true)
+                }
+                if (existingIdx >= 0) {
+                    val existing = playlistsMutable[existingIdx]
+                    val merged = LinkedHashSet(existing.trackIds).apply { addAll(resolvedIds) }
+                    playlistsMutable[existingIdx] = existing.copy(trackIds = merged.toList())
+                } else {
+                    playlistsMutable.add(
+                        Playlist(
+                            id = "pl_${UUID.randomUUID()}",
+                            name = plName,
+                            trackIds = resolvedIds.distinct(),
+                            isFavorites = false,
+                        ),
+                    )
+                }
+                restoredCount++
+            }
+        }
+
+        _tracks.value = tracksMutable
+        _playlists.value = playlistsMutable
+        saveToDisk()
+        restoredCount
+    }
+
     private fun extractTrackFromUri(
         uri: Uri,
         fallbackTitle: String,
@@ -522,6 +815,61 @@ class LocalMusicRepository(private val context: Context) {
                 return true
             }
             return !fileName.isNullOrBlank() && isAudioFileName(fileName)
+        }
+
+        fun guessAudioExtension(fileName: String?, mimeType: String?): String {
+            val fromName = fileName?.substringAfterLast('.', "")?.lowercase(Locale.ROOT).orEmpty()
+            if (fromName in AUDIO_EXTENSIONS) return fromName
+
+            return when (mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT)) {
+                "audio/mpeg", "audio/mp3" -> "mp3"
+                "audio/mp4", "audio/x-m4a", "audio/m4a" -> "m4a"
+                "audio/aac" -> "aac"
+                "audio/flac", "audio/x-flac" -> "flac"
+                "audio/wav", "audio/x-wav", "audio/wave" -> "wav"
+                "audio/ogg" -> "ogg"
+                "audio/opus" -> "opus"
+                "audio/webm" -> "webm"
+                else -> "mp3"
+            }
+        }
+
+        fun mimeForExtension(ext: String): String = when (ext.lowercase(Locale.ROOT)) {
+            "mp3" -> "audio/mpeg"
+            "m4a" -> "audio/mp4"
+            "aac" -> "audio/aac"
+            "flac" -> "audio/flac"
+            "wav" -> "audio/wav"
+            "ogg" -> "audio/ogg"
+            "opus" -> "audio/opus"
+            "webm" -> "audio/webm"
+            else -> "audio/mpeg"
+        }
+
+        fun sanitizeFileName(raw: String, fallbackExt: String): String {
+            val cleaned = raw
+                .replace(Regex("[\\\\/:*?\"<>|\\p{Cntrl}]"), "_")
+                .trim()
+                .trim('.')
+                .take(96)
+            val base = cleaned.ifBlank { "track_${System.currentTimeMillis()}" }
+            val ext = base.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            return if (ext in AUDIO_EXTENSIONS) base else "$base.$fallbackExt"
+        }
+
+        fun looksLikeTextErrorPage(file: File): Boolean {
+            return try {
+                val buf = ByteArray(128)
+                val read = FileInputStream(file).use { it.read(buf) }
+                if (read <= 0) return true
+                val head = String(buf, 0, read, Charsets.UTF_8).trimStart().lowercase(Locale.ROOT)
+                head.startsWith("<!doctype html") ||
+                    head.startsWith("<html") ||
+                    head.startsWith("{\"error") ||
+                    head.startsWith("{\"message")
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 }

@@ -6,7 +6,8 @@ import android.webkit.JavascriptInterface
 import android.webkit.WebView
 
 /**
- * JavaScript bridge connecting the Music and Movies WebViews to native Android playback controls.
+ * JavaScript bridge connecting the Music and Movies WebViews to native Android playback
+ * controls and song download handling (including blob:, data:, and direct HTTPS audio files).
  */
 class WebBridge(
     private val listener: BridgeListener,
@@ -17,6 +18,14 @@ class WebBridge(
         fun onPositionChanged(positionMs: Long, durationMs: Long) {}
         fun onMovieVideoStarted() {}
         fun onMovieVideoPaused() {}
+
+        // Song download bridge callbacks
+        fun onBeginBlobDownload(downloadId: String, fileName: String, mimeType: String, totalLength: Long = 0L) {}
+        fun onAppendBlobChunk(downloadId: String, base64Chunk: String) {}
+        fun onFinishBlobDownload(downloadId: String) {}
+        fun onFailBlobDownload(downloadId: String, reason: String) {}
+        fun onDirectAudioDownloadRequested(url: String, fileName: String, mimeType: String) {}
+        fun onDownloadUnavailable(reason: String) {}
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -62,6 +71,63 @@ class WebBridge(
         }
     }
 
+    // Chunked blob/data download callbacks run directly on the bridge thread for fast binary streaming
+    @JavascriptInterface
+    fun beginBlobDownload(downloadId: String?, fileName: String?, mimeType: String?, totalLength: Double) {
+        val id = downloadId?.trim().orEmpty()
+        if (id.isEmpty()) return
+        val safeTotal = if (totalLength.isFinite() && totalLength > 0) totalLength.toLong() else 0L
+        listener.onBeginBlobDownload(
+            downloadId = id,
+            fileName = fileName?.trim().orEmpty(),
+            mimeType = mimeType?.trim().orEmpty(),
+            totalLength = safeTotal,
+        )
+    }
+
+    @JavascriptInterface
+    fun appendBlobChunk(downloadId: String?, base64Chunk: String?) {
+        val id = downloadId?.trim().orEmpty()
+        val chunk = base64Chunk.orEmpty()
+        if (id.isEmpty() || chunk.isEmpty()) return
+        listener.onAppendBlobChunk(id, chunk)
+    }
+
+    @JavascriptInterface
+    fun finishBlobDownload(downloadId: String?) {
+        val id = downloadId?.trim().orEmpty()
+        if (id.isEmpty()) return
+        listener.onFinishBlobDownload(id)
+    }
+
+    @JavascriptInterface
+    fun failBlobDownload(downloadId: String?, reason: String?) {
+        val id = downloadId?.trim().orEmpty()
+        if (id.isEmpty()) return
+        listener.onFailBlobDownload(id, reason?.trim().orEmpty())
+    }
+
+    @JavascriptInterface
+    fun onDirectDownload(url: String?, fileName: String?, mimeType: String?) {
+        val safeUrl = url?.trim().orEmpty()
+        if (safeUrl.isEmpty()) return
+        mainHandler.post {
+            listener.onDirectAudioDownloadRequested(
+                url = safeUrl,
+                fileName = fileName?.trim().orEmpty(),
+                mimeType = mimeType?.trim().orEmpty(),
+            )
+        }
+    }
+
+    @JavascriptInterface
+    fun onDownloadUnavailable(reason: String?) {
+        val safeReason = reason?.trim().orEmpty()
+        mainHandler.post {
+            listener.onDownloadUnavailable(safeReason)
+        }
+    }
+
     companion object {
         const val MUSIC_INTERFACE_NAME = "AndroidMediaBridge"
         const val MOVIES_INTERFACE_NAME = "AndroidVideoBridge"
@@ -91,6 +157,10 @@ class WebBridge(
             evaluate(webView, "window.__streamhub && window.__streamhub.seekTo($sec);")
         }
 
+        fun requestDownloadCurrentSong(webView: WebView?) {
+            evaluate(webView, "window.__streamhub && window.__streamhub.downloadCurrentSong();")
+        }
+
         fun injectMusicBridgeScript(webView: WebView?) {
             evaluate(webView, MUSIC_OBSERVER_JS)
         }
@@ -116,8 +186,11 @@ class WebBridge(
         }
 
         /**
-         * Injects a lightweight observer for navigator.mediaSession + HTML5 media elements + DOM fallbacks
-         * and exposes window.__streamhub transport methods for native buttons/headsets/notification controls.
+         * Injects:
+         * 1. navigator.mediaSession + HTML5 media metadata/state observer
+         * 2. window.__streamhub native transport commands + downloadCurrentSong()
+         * 3. URL.createObjectURL blob cache + <a download> click interceptor so blob:, data:,
+         *    and direct audio downloads stream reliably into Android device storage.
          */
         private val MUSIC_OBSERVER_JS = """
             (function() {
@@ -133,6 +206,173 @@ class WebBridge(
                 var lastMetaSig = "";
                 var lastPlaying = null;
                 var lastPosSent = 0;
+                var lastMeta = { title: "", artist: "", album: "" };
+                var blobRegistry = new Map();
+                var dlCounter = 0;
+
+                // Track created Blob objects so even immediately-revoked blob: URLs can be saved
+                try {
+                    var origCreateObjectURL = URL.createObjectURL.bind(URL);
+                    URL.createObjectURL = function(obj) {
+                        var url = origCreateObjectURL(obj);
+                        try {
+                            if (obj && typeof obj.size === "number" && obj.size > 0 && typeof obj.arrayBuffer === "function") {
+                                blobRegistry.set(url, obj);
+                                if (blobRegistry.size > 12) {
+                                    var firstKey = blobRegistry.keys().next().value;
+                                    blobRegistry.delete(firstKey);
+                                }
+                            }
+                        } catch (e) {}
+                        return url;
+                    };
+                } catch (e) {}
+
+                function isLikelyAudioName(name) {
+                    if (!name) return false;
+                    return /\.(mp3|m4a|aac|flac|wav|ogg|opus|webm)(\?.*)?$/i.test(String(name));
+                }
+
+                function buildSuggestedFileName(rawName, mimeType) {
+                    var cleaned = (rawName || "").toString().trim();
+                    if (!cleaned && (lastMeta.artist || lastMeta.title)) {
+                        cleaned = (lastMeta.artist ? lastMeta.artist + " - " : "") + (lastMeta.title || "track");
+                    }
+                    if (!cleaned) cleaned = "streamhub_song_" + Date.now();
+                    if (!isLikelyAudioName(cleaned)) {
+                        var ext = "mp3";
+                        var mt = (mimeType || "").toLowerCase();
+                        if (mt.indexOf("flac") >= 0) ext = "flac";
+                        else if (mt.indexOf("wav") >= 0) ext = "wav";
+                        else if (mt.indexOf("ogg") >= 0) ext = "ogg";
+                        else if (mt.indexOf("opus") >= 0) ext = "opus";
+                        else if (mt.indexOf("mp4") >= 0 || mt.indexOf("m4a") >= 0) ext = "m4a";
+                        else if (mt.indexOf("aac") >= 0) ext = "aac";
+                        else if (mt.indexOf("webm") >= 0) ext = "webm";
+                        cleaned = cleaned + "." + ext;
+                    }
+                    return cleaned;
+                }
+
+                function sendBlobToNative(blob, fileName, mimeHint) {
+                    if (!window.AndroidMediaBridge || !blob) return;
+                    var id = "dl_" + Date.now() + "_" + (++dlCounter);
+                    var mime = mimeHint || blob.type || "audio/mpeg";
+                    var finalName = buildSuggestedFileName(fileName, mime);
+                    try {
+                        window.AndroidMediaBridge.beginBlobDownload(id, finalName, mime, blob.size || 0);
+                    } catch (e) {
+                        return;
+                    }
+                    var reader = new FileReader();
+                    reader.onerror = function() {
+                        try { window.AndroidMediaBridge.failBlobDownload(id, "read_error"); } catch (e) {}
+                    };
+                    reader.onload = function() {
+                        try {
+                            var dataUrl = String(reader.result || "");
+                            var comma = dataUrl.indexOf(",");
+                            var base64 = comma >= 0 ? dataUrl.substring(comma + 1) : dataUrl;
+                            var chunkSize = 262144; // 256 KB chars per JNI call (aligned to 4)
+                            for (var offset = 0; offset < base64.length; offset += chunkSize) {
+                                window.AndroidMediaBridge.appendBlobChunk(id, base64.substring(offset, offset + chunkSize));
+                            }
+                            window.AndroidMediaBridge.finishBlobDownload(id);
+                        } catch (e) {
+                            try { window.AndroidMediaBridge.failBlobDownload(id, String(e)); } catch (err) {}
+                        }
+                    };
+                    reader.readAsDataURL(blob);
+                }
+
+                function handleDataUrlDownload(dataUrl, fileName) {
+                    if (!window.AndroidMediaBridge || !dataUrl) return;
+                    var id = "dl_" + Date.now() + "_" + (++dlCounter);
+                    var header = dataUrl.substring(0, Math.min(dataUrl.length, 128));
+                    var semi = header.indexOf(";");
+                    var comma = dataUrl.indexOf(",");
+                    var mime = "audio/mpeg";
+                    if (header.indexOf("data:") === 0) {
+                        var endIdx = semi > 5 ? semi : comma;
+                        if (endIdx > 5) mime = header.substring(5, endIdx);
+                    }
+                    var finalName = buildSuggestedFileName(fileName, mime);
+                    var base64 = comma >= 0 ? dataUrl.substring(comma + 1) : "";
+                    if (!base64) return;
+                    var estBytes = Math.floor(base64.length * 0.75);
+                    try {
+                        window.AndroidMediaBridge.beginBlobDownload(id, finalName, mime, estBytes);
+                        var chunkSize = 262144;
+                        for (var offset = 0; offset < base64.length; offset += chunkSize) {
+                            window.AndroidMediaBridge.appendBlobChunk(id, base64.substring(offset, offset + chunkSize));
+                        }
+                        window.AndroidMediaBridge.finishBlobDownload(id);
+                    } catch (e) {
+                        try { window.AndroidMediaBridge.failBlobDownload(id, String(e)); } catch (err) {}
+                    }
+                }
+
+                function handleDownloadHref(href, downloadAttr) {
+                    if (!href) return false;
+                    var url = String(href).trim();
+                    if (url.indexOf("blob:") === 0) {
+                        var cached = blobRegistry.get(url);
+                        if (cached) {
+                            sendBlobToNative(cached, downloadAttr, cached.type);
+                            return true;
+                        }
+                        fetch(url)
+                            .then(function(r) { return r.blob(); })
+                            .then(function(b) { sendBlobToNative(b, downloadAttr, b.type); })
+                            .catch(function() {
+                                if (window.AndroidMediaBridge) {
+                                    try { window.AndroidMediaBridge.onDownloadUnavailable("blob_expired"); } catch (e) {}
+                                }
+                            });
+                        return true;
+                    }
+                    if (url.indexOf("data:audio") === 0 || (url.indexOf("data:") === 0 && isLikelyAudioName(downloadAttr))) {
+                        handleDataUrlDownload(url, downloadAttr);
+                        return true;
+                    }
+                    if (url.indexOf("https://") === 0 && (downloadAttr || isLikelyAudioName(url))) {
+                        if (window.AndroidMediaBridge) {
+                            try {
+                                window.AndroidMediaBridge.onDirectDownload(url, buildSuggestedFileName(downloadAttr || url.split("/").pop().split("?")[0], ""), "");
+                                return true;
+                            } catch (e) {}
+                        }
+                    }
+                    return false;
+                }
+
+                // Intercept programmatic <a download> clicks used by SPAs
+                try {
+                    var origAnchorClick = HTMLAnchorElement.prototype.click;
+                    HTMLAnchorElement.prototype.click = function() {
+                        var dlAttr = this.getAttribute("download");
+                        var href = this.href || this.getAttribute("href") || "";
+                        if ((dlAttr !== null || href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0) && handleDownloadHref(href, dlAttr || "")) {
+                            return;
+                        }
+                        return origAnchorClick.apply(this, arguments);
+                    };
+                } catch (e) {}
+
+                // Intercept user-tapped <a download> links
+                document.addEventListener("click", function(ev) {
+                    var el = ev.target;
+                    while (el && el.tagName !== "A") {
+                        el = el.parentElement;
+                    }
+                    if (!el) return;
+                    var dlAttr = el.getAttribute("download");
+                    var href = el.href || el.getAttribute("href") || "";
+                    if ((dlAttr !== null || href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0) && handleDownloadHref(href, dlAttr || "")) {
+                        ev.preventDefault();
+                        ev.stopPropagation();
+                    }
+                }, true);
 
                 function safePostMeta(meta) {
                     if (!window.AndroidMediaBridge) return;
@@ -140,6 +380,9 @@ class WebBridge(
                     var artist = (meta.artist || "").toString().trim();
                     var album = (meta.album || "").toString().trim();
                     var artwork = (meta.artwork || "").toString().trim();
+                    if (title) lastMeta.title = title;
+                    if (artist) lastMeta.artist = artist;
+                    if (album) lastMeta.album = album;
                     var sig = title + "|" + artist + "|" + album + "|" + artwork;
                     if (sig !== lastMetaSig && (title || artist || artwork)) {
                         lastMetaSig = sig;
@@ -433,6 +676,37 @@ class WebBridge(
                             try { m.currentTime = seconds; } catch (e) {}
                         }
                     },
+                    downloadCurrentSong: function() {
+                        readMetadata();
+                        var m = getPrimaryMedia();
+                        var src = m ? (m.currentSrc || m.src || "") : "";
+                        if (!src) {
+                            // Try clicking the page's own download button if present
+                            var clicked = clickFirstButton([
+                                'button[aria-label*="Download" i]',
+                                'a[aria-label*="Download" i]',
+                                'button[title*="Download" i]',
+                                'a[title*="Download" i]',
+                                'a[download]'
+                            ]);
+                            if (!clicked && window.AndroidMediaBridge) {
+                                try { window.AndroidMediaBridge.onDownloadUnavailable("no_source"); } catch (e) {}
+                            }
+                            return;
+                        }
+                        if (src.indexOf("mediasource:") === 0) {
+                            if (window.AndroidMediaBridge) {
+                                try { window.AndroidMediaBridge.onDownloadUnavailable("mse_stream"); } catch (e) {}
+                            }
+                            return;
+                        }
+                        var fileName = buildSuggestedFileName("", "");
+                        if (!handleDownloadHref(src, fileName)) {
+                            if (window.AndroidMediaBridge) {
+                                try { window.AndroidMediaBridge.onDirectDownload(src, fileName, ""); } catch (e) {}
+                            }
+                        }
+                    },
                     syncNow: function() {
                         scanMedia();
                         readMetadata();
@@ -444,7 +718,6 @@ class WebBridge(
                 scanMedia();
                 readMetadata();
 
-                // Observe dynamic audio/video elements added by SPAs
                 try {
                     var observer = new MutationObserver(function() {
                         scanMedia();
@@ -453,7 +726,6 @@ class WebBridge(
                     observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
                 } catch (e) {}
 
-                // Light periodic sync for metadata changes that don't mutate media elements
                 setInterval(function() {
                     readMetadata();
                     safePostState(anyMediaPlaying());
@@ -461,10 +733,6 @@ class WebBridge(
             })();
         """.trimIndent()
 
-        /**
-         * Injects a lightweight observer in the Movies tab to notify native code when video starts
-         * so Music playback is paused automatically without auto-resuming.
-         */
         private val MOVIES_OBSERVER_JS = """
             (function() {
                 if (window.__streamhubMoviesInstalled) return;

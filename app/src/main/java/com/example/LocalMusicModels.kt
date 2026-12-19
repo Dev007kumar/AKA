@@ -21,6 +21,68 @@ enum class RepeatMode {
     }
 }
 
+enum class OfflineSortMode {
+    RECENT,
+    TITLE,
+    ARTIST,
+    DURATION,
+}
+
+enum class DownloadStatus {
+    QUEUED,
+    DOWNLOADING,
+    SAVING,
+    COMPLETED,
+    FAILED,
+    CANCELLED,
+}
+
+/**
+ * Tracks a single active, completed, failed, or cancelled download in the in-app Download Queue.
+ */
+data class DownloadQueueItem(
+    val id: String,
+    val fileName: String,
+    val sourceUrl: String = "",
+    val mimeType: String? = null,
+    val downloadManagerId: Long? = null,
+    val isBlob: Boolean = false,
+    val isAudio: Boolean = true,
+    val bytesDownloaded: Long = 0L,
+    val totalBytes: Long = 0L,
+    val progressPercent: Int = 0,
+    val status: DownloadStatus = DownloadStatus.QUEUED,
+    val errorMessage: String? = null,
+    val createdAtMs: Long = System.currentTimeMillis(),
+) {
+    val isActive: Boolean
+        get() = status == DownloadStatus.QUEUED ||
+            status == DownloadStatus.DOWNLOADING ||
+            status == DownloadStatus.SAVING
+
+    val canRetry: Boolean
+        get() = (status == DownloadStatus.FAILED || status == DownloadStatus.CANCELLED) &&
+            !isBlob && sourceUrl.startsWith("https://")
+}
+
+/**
+ * Equalizer preset metadata and live band settings.
+ */
+data class EqualizerBandState(
+    val index: Int,
+    val label: String,
+    val levelMb: Int,
+)
+
+data class EqualizerState(
+    val isAvailable: Boolean = false,
+    val isEnabled: Boolean = false,
+    val minLevelMb: Int = -1500,
+    val maxLevelMb: Int = 1500,
+    val activePreset: String = "Flat",
+    val bands: List<EqualizerBandState> = emptyList(),
+)
+
 /**
  * Represents a locally playable offline audio track (either downloaded in-app or imported via SAF)
  * or a bookmarked web track saved from the Music tab.
@@ -63,7 +125,9 @@ data class OfflinePlayerState(
     val isBuffering: Boolean = false,
     val positionMs: Long = 0L,
     val durationMs: Long = 0L,
+    val playbackSpeed: Float = 1.0f,
     val shuffleEnabled: Boolean = false,
     val repeatMode: RepeatMode = RepeatMode.OFF,
+    val equalizer: EqualizerState = EqualizerState(),
     val errorMessage: String? = null,
 )

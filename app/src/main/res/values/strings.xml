@@ -83,7 +83,13 @@
 
     <string name="download_started">Downloading %1$s</string>
     <string name="download_audio_started">Downloading %1$s to Offline Music</string>
+    <string name="download_saved_storage">Saved \"%1$s\" to Music/StreamHub &amp; Offline</string>
+    <string name="download_saving">Saving \"%1$s\"…</string>
+    <string name="download_no_audio_source">Play a song first or tap the site\'s download button</string>
+    <string name="download_stream_not_direct">This stream can\'t be downloaded directly; use the site\'s download button if available</string>
     <string name="download_failed">Unable to start download</string>
+    <string name="download_failed_named">Failed to download %1$s</string>
+    <string name="action_download_song">Download song</string>
     <string name="external_link_unavailable">No app found to open this link</string>
     <string name="blocked_redirect">Blocked redirect to external site</string>
     <string name="music_paused_for_video">Music paused for video playback</string>
@@ -97,4 +103,54 @@
     <string name="sleep_timer_ended">Sleep timer paused music</string>
     <string name="sleep_timer_set">Sleep timer set for %1$d min</string>
     <string name="sleep_timer_cancelled">Sleep timer cancelled</string>
+
+    <string name="downloads_queue_title">Downloads</string>
+    <string name="downloads_clear_done">Clear finished</string>
+    <string name="downloads_status_queued">Queued</string>
+    <string name="downloads_status_downloading">Downloading…</string>
+    <string name="downloads_status_saving">Saving to storage…</string>
+    <string name="downloads_status_saved">Saved</string>
+    <string name="downloads_status_failed">Failed</string>
+    <string name="downloads_status_cancelled">Cancelled</string>
+    <string name="downloads_retry_unavailable">Retry isn\'t available for this blob download — tap Download again in Music</string>
+
+    <string name="sort_recent">Recent</string>
+    <string name="sort_title">Title</string>
+    <string name="sort_artist">Artist</string>
+    <string name="sort_duration">Duration</string>
+
+    <string name="action_play_next">Play Next</string>
+    <string name="action_add_to_queue">Add to Queue</string>
+    <string name="action_edit_info">Edit info</string>
+    <string name="action_up_next">Up Next</string>
+    <string name="action_equalizer">Equalizer</string>
+    <string name="action_speed">Speed</string>
+    <string name="action_move_up">Move up</string>
+    <string name="action_move_down">Move down</string>
+    <string name="action_export_playlists">Export backup</string>
+    <string name="action_import_playlists">Import backup</string>
+
+    <string name="edit_track_title">Edit Song Info</string>
+    <string name="edit_field_title">Title</string>
+    <string name="edit_field_artist">Artist</string>
+    <string name="edit_field_album">Album</string>
+    <string name="track_updated">Song info updated</string>
+    <string name="queue_added_next">Playing \"%1$s\" next</string>
+    <string name="queue_added_end">Added \"%1$s\" to queue</string>
+    <string name="queue_empty">Queue is empty</string>
+
+    <string name="eq_title">Audio &amp; Equalizer</string>
+    <string name="eq_enable">Enable Equalizer</string>
+    <string name="eq_unavailable">System equalizer isn\'t available on this audio device</string>
+    <string name="eq_preset_flat">Flat</string>
+    <string name="eq_preset_bass">Bass</string>
+    <string name="eq_preset_vocal">Vocal</string>
+    <string name="eq_preset_pop">Pop</string>
+    <string name="eq_preset_rock">Rock</string>
+    <string name="eq_speed_label">Playback Speed</string>
+
+    <string name="backup_exported">Exported %1$d playlist(s)</string>
+    <string name="backup_export_failed">Couldn\'t export playlist backup</string>
+    <string name="backup_imported">Restored %1$d playlist(s)</string>
+    <string name="backup_import_failed">Invalid or unreadable backup file</string>
 </resources>

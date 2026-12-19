@@ -15,8 +15,14 @@ import android.content.res.Configuration
 import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
+import android.os.Environment
 import android.os.IBinder
+import android.util.Base64
 import android.util.Rational
+import java.io.File
+import java.io.FileOutputStream
+import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.Dispatchers
 import android.view.Gravity
 import android.view.View
 import android.view.ViewGroup
@@ -59,6 +65,7 @@ class MainActivity : ComponentActivity(),
 
     private lateinit var prefs: android.content.SharedPreferences
     private lateinit var repository: LocalMusicRepository
+    private lateinit var downloadQueueManager: DownloadQueueManager
     private lateinit var webViewContainer: FrameLayout
     private lateinit var musicSwipeLayout: SwipeRefreshLayout
     private lateinit var moviesSwipeLayout: SwipeRefreshLayout
@@ -98,15 +105,97 @@ class MainActivity : ComponentActivity(),
             }
         }
 
-    // Automatically detects completed in-app audio downloads and refreshes Offline tab
+    // Zero-permission SAF document creator for exporting playlist backups
+    private val exportPlaylistsLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) {
+                lifecycleScope.launch {
+                    try {
+                        val count = repository.exportPlaylistsToUri(uri)
+                        showMessage(getString(R.string.backup_exported, count))
+                    } catch (_: Exception) {
+                        showMessage(getString(R.string.backup_export_failed))
+                    }
+                }
+            }
+        }
+
+    // Zero-permission SAF document picker for restoring playlist backups
+    private val importPlaylistsLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                lifecycleScope.launch {
+                    try {
+                        val count = repository.importPlaylistsFromUri(uri)
+                        if (count >= 0) {
+                            showMessage(getString(R.string.backup_imported, count))
+                        } else {
+                            showMessage(getString(R.string.backup_import_failed))
+                        }
+                    } catch (_: Exception) {
+                        showMessage(getString(R.string.backup_import_failed))
+                    }
+                }
+            }
+        }
+
+    private data class ActiveBlobDownload(
+        val fileName: String,
+        val mimeType: String,
+        val tempFile: File,
+        val output: FileOutputStream,
+    )
+
+    private data class PendingDmDownload(
+        val fileName: String,
+        val mimeType: String?,
+        val isAudio: Boolean,
+    )
+
+    private val activeBlobDownloads = ConcurrentHashMap<String, ActiveBlobDownload>()
+    private val pendingDmDownloads = ConcurrentHashMap<Long, PendingDmDownload>()
+
+    // Automatically detects completed in-app audio downloads, mirrors them to public Music/StreamHub, and refreshes Offline tab
     private val downloadCompleteReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
-            if (intent?.action == DownloadManager.ACTION_DOWNLOAD_COMPLETE) {
-                lifecycleScope.launch {
-                    val added = repository.scanDownloadedMusic()
-                    if (added > 0) {
-                        showMessage(getString(R.string.offline_downloads_synced, added))
+            if (intent?.action != DownloadManager.ACTION_DOWNLOAD_COMPLETE) return
+            val completedId = intent.getLongExtra(DownloadManager.EXTRA_DOWNLOAD_ID, -1L)
+            val pending = if (completedId > 0L) pendingDmDownloads.remove(completedId) else null
+
+            lifecycleScope.launch(Dispatchers.IO) {
+                var savedName: String? = null
+                var failedName: String? = null
+
+                if (completedId > 0L) {
+                    val dm = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
+                    val cursor = dm?.query(DownloadManager.Query().setFilterById(completedId))
+                    cursor?.use { c ->
+                        if (c.moveToFirst()) {
+                            val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                            val status = if (statusIdx >= 0) c.getInt(statusIdx) else -1
+                            if (status == DownloadManager.STATUS_SUCCESSFUL) {
+                                downloadQueueManager.markDownloadManagerCompleted(completedId, success = true)
+                                if (pending?.isAudio == true) {
+                                    val musicDir = getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+                                    val localFile = musicDir?.let { File(it, pending.fileName) }
+                                    if (localFile != null && localFile.exists()) {
+                                        repository.mirrorFileToPublicStorage(localFile, pending.mimeType)
+                                        savedName = pending.fileName
+                                    }
+                                }
+                            } else if (status == DownloadManager.STATUS_FAILED) {
+                                downloadQueueManager.markDownloadManagerCompleted(completedId, success = false)
+                                failedName = pending?.fileName ?: "song"
+                            }
+                        }
                     }
+                }
+
+                val added = repository.scanDownloadedMusic()
+                when {
+                    failedName != null -> showMessage(getString(R.string.download_failed_named, failedName))
+                    savedName != null -> showMessage(getString(R.string.download_saved_storage, savedName))
+                    added > 0 -> showMessage(getString(R.string.offline_downloads_synced, added))
                 }
             }
         }
@@ -144,6 +233,7 @@ class MainActivity : ComponentActivity(),
         }
 
         override fun onPlaybackStateChanged(isPlaying: Boolean) {
+            musicWebView.keepAliveInBackground = isPlaying
             uiState.update { it.copy(isMusicPlaying = isPlaying) }
             if (isPlaying) {
                 ensureNotificationPermission()
@@ -154,6 +244,114 @@ class MainActivity : ComponentActivity(),
 
         override fun onPositionChanged(positionMs: Long, durationMs: Long) {
             mediaService?.updatePosition(positionMs, durationMs)
+        }
+
+        override fun onBeginBlobDownload(
+            downloadId: String,
+            fileName: String,
+            mimeType: String,
+            totalLength: Long,
+        ) {
+            try {
+                val safeName = fileName.ifBlank { "song.mp3" }
+                val tempFile = File(cacheDir, "dl_${System.currentTimeMillis()}_${downloadId.hashCode()}.tmp")
+                val out = FileOutputStream(tempFile)
+                activeBlobDownloads[downloadId] = ActiveBlobDownload(
+                    fileName = safeName,
+                    mimeType = mimeType,
+                    tempFile = tempFile,
+                    output = out,
+                )
+                downloadQueueManager.registerBlobItem(
+                    id = downloadId,
+                    fileName = safeName,
+                    mimeType = mimeType.ifBlank { null },
+                    totalBytes = totalLength,
+                )
+                showMessage(getString(R.string.download_saving, fileName.ifBlank { "song" }))
+            } catch (_: Exception) {
+                downloadQueueManager.markFailed(downloadId, "init_error")
+                showMessage(getString(R.string.download_failed))
+            }
+        }
+
+        override fun onAppendBlobChunk(downloadId: String, base64Chunk: String) {
+            val active = activeBlobDownloads[downloadId] ?: return
+            try {
+                val bytes = Base64.decode(base64Chunk, Base64.DEFAULT)
+                synchronized(active.output) {
+                    active.output.write(bytes)
+                }
+                downloadQueueManager.updateBlobProgress(downloadId, bytes.size.toLong())
+            } catch (_: Exception) {
+                onFailBlobDownload(downloadId, "decode_error")
+            }
+        }
+
+        override fun onFinishBlobDownload(downloadId: String) {
+            val active = activeBlobDownloads.remove(downloadId) ?: return
+            val snapshot = uiState.value
+            downloadQueueManager.markSaving(downloadId)
+            lifecycleScope.launch(Dispatchers.IO) {
+                try {
+                    synchronized(active.output) {
+                        active.output.flush()
+                        active.output.close()
+                    }
+                    val savedTrack = repository.saveTempAudioToStorage(
+                        tempFile = active.tempFile,
+                        requestedFileName = active.fileName,
+                        mimeType = active.mimeType.ifBlank { null },
+                        titleHint = snapshot.currentTrackTitle,
+                        artistHint = snapshot.currentTrackArtist,
+                        albumHint = snapshot.currentTrackAlbum,
+                    )
+                    if (savedTrack != null) {
+                        downloadQueueManager.markCompleted(downloadId, savedTrack.title)
+                        showMessage(getString(R.string.download_saved_storage, savedTrack.title))
+                    } else {
+                        downloadQueueManager.markFailed(downloadId, "save_failed")
+                        showMessage(getString(R.string.download_failed_named, active.fileName))
+                    }
+                } catch (_: Exception) {
+                    active.tempFile.delete()
+                    downloadQueueManager.markFailed(downloadId, "io_error")
+                    showMessage(getString(R.string.download_failed_named, active.fileName))
+                }
+            }
+        }
+
+        override fun onFailBlobDownload(downloadId: String, reason: String) {
+            val active = activeBlobDownloads.remove(downloadId) ?: return
+            try {
+                active.output.close()
+            } catch (_: Exception) {
+                // Ignore
+            }
+            active.tempFile.delete()
+            downloadQueueManager.markFailed(downloadId, reason)
+            showMessage(getString(R.string.download_failed_named, active.fileName))
+        }
+
+        override fun onDirectAudioDownloadRequested(url: String, fileName: String, mimeType: String) {
+            WebViewConfigurator.enqueueDirectDownload(
+                context = this@MainActivity,
+                url = url,
+                userAgent = musicWebView.settings.userAgentString,
+                contentDisposition = null,
+                mimeType = mimeType.ifBlank { null },
+                suggestedName = fileName.ifBlank { null },
+                callbacks = this@MainActivity,
+            )
+        }
+
+        override fun onDownloadUnavailable(reason: String) {
+            val messageRes = if (reason == "mse_stream") {
+                R.string.download_stream_not_direct
+            } else {
+                R.string.download_no_audio_source
+            }
+            showMessage(getString(messageRes))
         }
     }
 
@@ -175,7 +373,13 @@ class MainActivity : ComponentActivity(),
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         repository = LocalMusicRepository(this)
+        downloadQueueManager = DownloadQueueManager(this, lifecycleScope)
         observeRepository()
+        lifecycleScope.launch {
+            downloadQueueManager.items.collect { items ->
+                uiState.update { it.copy(downloadItems = items) }
+            }
+        }
 
         val initialTab = resolveInitialTab(intent, savedInstanceState)
 
@@ -212,16 +416,37 @@ class MainActivity : ComponentActivity(),
                     onSetSleepTimer = ::startSleepTimer,
                     onCancelSleepTimer = ::cancelSleepTimer,
                     onToggleFavoriteWebTrack = ::toggleFavoriteWebTrack,
+                    onDownloadCurrentSong = { WebBridge.requestDownloadCurrentSong(musicWebView) },
                     onImportAudio = ::launchAudioImporter,
                     onScanDownloads = ::scanDownloadsManually,
+                    onCancelDownload = ::cancelDownloadItem,
+                    onRetryDownload = ::retryDownloadItem,
+                    onRemoveDownload = { item -> downloadQueueManager.removeItem(item.id) },
+                    onClearFinishedDownloads = { downloadQueueManager.clearFinished() },
                     onPlayOfflineQueue = ::playOfflineQueue,
                     onShufflePlayOffline = ::shufflePlayOffline,
+                    onPlayNext = ::playTrackNext,
+                    onAddToQueue = ::addTrackToQueue,
+                    onMoveQueueItem = { from, to -> mediaService?.moveOfflineQueueItem(from, to) },
+                    onRemoveQueueItem = { idx -> mediaService?.removeOfflineQueueItem(idx) },
+                    onJumpToQueueIndex = { idx ->
+                        ensureNotificationPermission()
+                        ensureServiceStarted()
+                        mediaService?.jumpToOfflineQueueIndex(idx)
+                    },
+                    onEditTrack = ::editTrackMetadata,
                     onToggleOfflinePlayPause = ::toggleOfflinePlayPause,
                     onOfflineNext = { mediaService?.skipOfflineNext() },
                     onOfflinePrevious = { mediaService?.skipOfflinePrevious() },
                     onOfflineSeekTo = { pos -> mediaService?.seekOfflineTo(pos) },
                     onToggleShuffle = { mediaService?.toggleShuffle() },
                     onCycleRepeat = { mediaService?.cycleRepeatMode() },
+                    onSelectSpeed = { speed -> mediaService?.setPlaybackSpeed(speed) },
+                    onToggleEqualizer = { enabled -> mediaService?.setEqualizerEnabled(enabled) },
+                    onSelectEqPreset = { preset -> mediaService?.applyEqualizerPreset(preset) },
+                    onEqBandLevelChanged = { bandIdx, levelMb ->
+                        mediaService?.setEqualizerBandLevel(bandIdx, levelMb)
+                    },
                     onToggleFavoriteTrack = ::toggleFavoriteTrack,
                     onRemoveOfflineTrack = ::removeOfflineTrack,
                     onCreatePlaylist = ::createPlaylist,
@@ -231,6 +456,12 @@ class MainActivity : ComponentActivity(),
                     onAddTracksToPlaylist = ::addTracksToPlaylist,
                     onRemoveTrackFromPlaylist = ::removeTrackFromPlaylist,
                     onOpenWebTrackInMusic = ::openWebTrackInMusic,
+                    onExportPlaylists = {
+                        exportPlaylistsLauncher.launch("streamhub-playlists-backup.json")
+                    },
+                    onImportPlaylists = {
+                        importPlaylistsLauncher.launch(arrayOf("application/json", "*/*"))
+                    },
                 )
             }
         }
@@ -272,16 +503,30 @@ class MainActivity : ComponentActivity(),
     override fun onPause() {
         super.onPause()
         CookieManager.getInstance().flush()
-        // Intentionally do NOT pause musicWebView so background playback continues seamlessly
+        if (!uiState.value.isMusicPlaying) {
+            musicWebView.onPause()
+        }
         if (!isInPictureInPictureMode && !uiState.value.isFullscreen) {
+            moviesWebView.evaluateJavascript(
+                "(function(){document.querySelectorAll('video').forEach(function(v){try{v.pause();}catch(e){}});})();",
+                null,
+            )
             moviesWebView.onPause()
         }
     }
 
     override fun onResume() {
         super.onResume()
-        musicWebView.onResume()
-        moviesWebView.onResume()
+        if (uiState.value.selectedTab == AppTab.MUSIC || uiState.value.isMusicPlaying) {
+            musicWebView.onResume()
+        } else {
+            musicWebView.onPause()
+        }
+        if (uiState.value.selectedTab == AppTab.MOVIES || uiState.value.isFullscreen || isInPictureInPictureMode) {
+            moviesWebView.onResume()
+        } else {
+            moviesWebView.onPause()
+        }
     }
 
     override fun onUserLeaveHint() {
@@ -305,6 +550,7 @@ class MainActivity : ComponentActivity(),
         } catch (_: IllegalArgumentException) {
             // Already unregistered
         }
+        downloadQueueManager.release()
         if (isServiceBound) {
             serviceStateJob?.cancel()
             mediaService?.setCommandListener(null)
@@ -330,11 +576,12 @@ class MainActivity : ComponentActivity(),
             setBackgroundColor(Color.TRANSPARENT)
         }
 
-        musicWebView = BackgroundFriendlyWebView(this, keepAliveInBackground = true).apply {
+        musicWebView = BackgroundFriendlyWebView(this, keepAliveInBackground = false).apply {
             layoutParams = ViewGroup.LayoutParams(
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            setLayerType(View.LAYER_TYPE_NONE, null)
         }
         musicSwipeLayout = createSwipeWrapper(musicWebView)
 
@@ -343,6 +590,7 @@ class MainActivity : ComponentActivity(),
                 ViewGroup.LayoutParams.MATCH_PARENT,
                 ViewGroup.LayoutParams.MATCH_PARENT,
             )
+            setLayerType(View.LAYER_TYPE_NONE, null)
         }
         moviesSwipeLayout = createSwipeWrapper(moviesWebView)
 
@@ -425,6 +673,26 @@ class MainActivity : ComponentActivity(),
     private fun applyTabVisibility(tab: AppTab) {
         musicSwipeLayout.visibility = if (tab == AppTab.MUSIC) View.VISIBLE else View.GONE
         moviesSwipeLayout.visibility = if (tab == AppTab.MOVIES) View.VISIBLE else View.GONE
+
+        if (tab == AppTab.MOVIES) {
+            moviesWebView.onResume()
+            moviesWebView.postInvalidateOnAnimation()
+        } else if (!uiState.value.isFullscreen && !isInPictureInPictureMode) {
+            // Release hidden video decoder & ImageReader buffers when Movies tab is not visible
+            moviesWebView.evaluateJavascript(
+                "(function(){document.querySelectorAll('video').forEach(function(v){try{v.pause();}catch(e){}});})();",
+                null,
+            )
+            moviesWebView.onPause()
+        }
+
+        if (tab == AppTab.MUSIC) {
+            musicWebView.onResume()
+            musicWebView.postInvalidateOnAnimation()
+        } else if (!uiState.value.isMusicPlaying) {
+            // Pause hidden Music WebView compositor when no web audio is playing to free GL buffers
+            musicWebView.onPause()
+        }
     }
 
     private fun activeWebView(): WebView {
@@ -551,6 +819,62 @@ class MainActivity : ComponentActivity(),
         ensureNotificationPermission()
         ensureServiceStarted()
         mediaService?.toggleOfflinePlayPause()
+    }
+
+    private fun playTrackNext(track: LocalTrack) {
+        ensureNotificationPermission()
+        ensureServiceStarted()
+        mediaService?.playOfflineNext(track)
+        showMessage(getString(R.string.queue_added_next, track.title))
+    }
+
+    private fun addTrackToQueue(track: LocalTrack) {
+        ensureNotificationPermission()
+        ensureServiceStarted()
+        mediaService?.addOfflineToQueue(track)
+        showMessage(getString(R.string.queue_added_end, track.title))
+    }
+
+    private fun editTrackMetadata(track: LocalTrack, title: String, artist: String, album: String) {
+        lifecycleScope.launch {
+            val updated = repository.updateTrackMetadata(track.id, title, artist, album)
+            if (updated != null) {
+                mediaService?.syncUpdatedTrackMetadata(updated)
+                showMessage(getString(R.string.track_updated))
+            }
+        }
+    }
+
+    private fun cancelDownloadItem(item: DownloadQueueItem) {
+        val cancelled = downloadQueueManager.cancelItem(item.id)
+        if (cancelled?.isBlob == true) {
+            val active = activeBlobDownloads.remove(item.id)
+            if (active != null) {
+                try {
+                    active.output.close()
+                } catch (_: Exception) {
+                    // Ignore
+                }
+                active.tempFile.delete()
+            }
+        }
+    }
+
+    private fun retryDownloadItem(item: DownloadQueueItem) {
+        if (!item.canRetry) {
+            showMessage(getString(R.string.downloads_retry_unavailable))
+            return
+        }
+        downloadQueueManager.removeItem(item.id)
+        WebViewConfigurator.enqueueDirectDownload(
+            context = this,
+            url = item.sourceUrl,
+            userAgent = musicWebView.settings.userAgentString,
+            contentDisposition = null,
+            mimeType = item.mimeType,
+            suggestedName = item.fileName,
+            callbacks = this,
+        )
     }
 
     private fun toggleFavoriteWebTrack() {
@@ -749,6 +1073,23 @@ class MainActivity : ComponentActivity(),
     override fun onDownloadEvent(messageRes: Int, fileName: String?, isAudio: Boolean) {
         val message = if (fileName != null) getString(messageRes, fileName) else getString(messageRes)
         showMessage(message)
+    }
+
+    override fun onDownloadEnqueued(
+        downloadId: Long,
+        fileName: String,
+        mimeType: String?,
+        isAudio: Boolean,
+        sourceUrl: String,
+    ) {
+        pendingDmDownloads[downloadId] = PendingDmDownload(fileName, mimeType, isAudio)
+        downloadQueueManager.registerDownloadManagerItem(
+            downloadId = downloadId,
+            fileName = fileName,
+            sourceUrl = sourceUrl,
+            mimeType = mimeType,
+            isAudio = isAudio,
+        )
     }
 
     override fun onPageFinished(tab: AppTab, view: WebView) {

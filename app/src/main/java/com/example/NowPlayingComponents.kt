@@ -26,6 +26,7 @@ import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Favorite
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Repeat
@@ -244,6 +245,8 @@ fun NowPlayingSheet(
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onOpenSleepTimer: () -> Unit,
+    onOpenQueue: () -> Unit,
+    onOpenEffects: () -> Unit,
 ) {
     val track = playerState.currentTrack ?: return
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -439,44 +442,116 @@ fun NowPlayingSheet(
             HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
             Spacer(modifier = Modifier.height(8.dp))
 
-            Row(
+            val hasCustomSpeed = kotlin.math.abs(playerState.playbackSpeed - 1.0f) >= 0.01f
+            val effectsActive = playerState.equalizer.isEnabled || hasCustomSpeed
+            Column(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceEvenly,
+                verticalArrangement = Arrangement.spacedBy(2.dp),
             ) {
-                TextButton(
-                    onClick = onAddToPlaylist,
-                    modifier = Modifier.testTag("now_playing_add_to_playlist"),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    Icon(
-                        imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
-                        contentDescription = null,
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_add_to_playlist))
+                    TextButton(
+                        onClick = onOpenQueue,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("now_playing_queue_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.QueueMusic,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (playerState.queue.isNotEmpty()) {
+                                "${stringResource(R.string.action_up_next)} (${playerState.queue.size})"
+                            } else {
+                                stringResource(R.string.action_up_next)
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        onClick = onOpenEffects,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("now_playing_effects_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.GraphicEq,
+                            contentDescription = null,
+                            tint = if (effectsActive) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (hasCustomSpeed) {
+                                "${playerState.playbackSpeed}x • EQ"
+                            } else {
+                                stringResource(R.string.action_equalizer)
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
-                TextButton(
-                    onClick = onOpenSleepTimer,
-                    modifier = Modifier.testTag("now_playing_sleep_timer"),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceEvenly,
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Bedtime,
-                        contentDescription = null,
-                        tint = if (sleepTimerRemainingSeconds != null) {
-                            MaterialTheme.colorScheme.secondary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                        modifier = Modifier.size(20.dp),
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = if (sleepTimerRemainingSeconds != null) {
-                            formatDuration(sleepTimerRemainingSeconds * 1000L)
-                        } else {
-                            stringResource(R.string.action_sleep_timer)
-                        },
-                    )
+                    TextButton(
+                        onClick = onAddToPlaylist,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("now_playing_add_to_playlist"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                            contentDescription = null,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.action_add_to_playlist),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    TextButton(
+                        onClick = onOpenSleepTimer,
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("now_playing_sleep_timer"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Bedtime,
+                            contentDescription = null,
+                            tint = if (sleepTimerRemainingSeconds != null) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = if (sleepTimerRemainingSeconds != null) {
+                                formatDuration(sleepTimerRemainingSeconds * 1000L)
+                            } else {
+                                stringResource(R.string.action_sleep_timer)
+                            },
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

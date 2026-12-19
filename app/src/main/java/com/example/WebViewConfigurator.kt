@@ -29,12 +29,12 @@ import java.util.Locale
  */
 class BackgroundFriendlyWebView(
     context: Context,
-    private val keepAliveInBackground: Boolean,
+    @Volatile var keepAliveInBackground: Boolean = false,
 ) : WebView(context) {
 
     override fun onWindowVisibilityChanged(visibility: Int) {
         if (keepAliveInBackground && visibility != View.VISIBLE) {
-            // Prevent Chromium from suspending JS/audio timers when app goes to background
+            // Keep JS/audio timers active only while background audio playback is active
             super.onWindowVisibilityChanged(View.VISIBLE)
         } else {
             super.onWindowVisibilityChanged(visibility)
@@ -54,6 +54,13 @@ object WebViewConfigurator {
         fun onExternalLinkError()
         fun onBlockedRedirect(tab: AppTab, url: String)
         fun onDownloadEvent(messageRes: Int, fileName: String?, isAudio: Boolean = false)
+        fun onDownloadEnqueued(
+            downloadId: Long,
+            fileName: String,
+            mimeType: String?,
+            isAudio: Boolean,
+            sourceUrl: String = "",
+        ) {}
         fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback)
         fun onHideCustomView()
         fun onPageFinished(tab: AppTab, view: WebView)
@@ -138,7 +145,15 @@ object WebViewConfigurator {
                 callbacks.onDownloadEvent(R.string.download_failed, null, false)
                 return@setDownloadListener
             }
-            startDownload(context, parsed, userAgent, contentDisposition, mimeType, callbacks)
+            startDownload(
+                context = context,
+                uri = parsed,
+                userAgent = userAgent,
+                contentDisposition = contentDisposition,
+                mimeType = mimeType,
+                suggestedName = null,
+                callbacks = callbacks,
+            )
         }
 
         webView.webViewClient = object : WebViewClient() {
@@ -159,6 +174,22 @@ object WebViewConfigurator {
 
                 // Block non-HTTPS schemes completely
                 if (scheme != "https") {
+                    return true
+                }
+
+                // Allow explicit user-tapped audio file download links even on CDN domains
+                if (request.hasGesture() && tab == AppTab.MUSIC &&
+                    LocalMusicRepository.isAudioFileName(uri.lastPathSegment.orEmpty())
+                ) {
+                    enqueueDirectDownload(
+                        context = context,
+                        url = uri.toString(),
+                        userAgent = view.settings.userAgentString,
+                        contentDisposition = null,
+                        mimeType = null,
+                        suggestedName = uri.lastPathSegment,
+                        callbacks = callbacks,
+                    )
                     return true
                 }
 
@@ -292,21 +323,54 @@ object WebViewConfigurator {
         }
     }
 
+    fun enqueueDirectDownload(
+        context: Context,
+        url: String,
+        userAgent: String?,
+        contentDisposition: String?,
+        mimeType: String?,
+        suggestedName: String? = null,
+        callbacks: TabWebCallbacks,
+    ) {
+        val parsed = Uri.parse(url)
+        if (!"https".equals(parsed.scheme, ignoreCase = true)) {
+            callbacks.onDownloadEvent(R.string.download_failed, null, false)
+            return
+        }
+        startDownload(context, parsed, userAgent, contentDisposition, mimeType, suggestedName, callbacks)
+    }
+
     private fun startDownload(
         context: Context,
         uri: Uri,
         userAgent: String?,
         contentDisposition: String?,
         mimeType: String?,
+        suggestedName: String? = null,
         callbacks: TabWebCallbacks,
     ) {
         try {
-            val fileName = URLUtil.guessFileName(uri.toString(), contentDisposition, mimeType)
-            val isAudio = LocalMusicRepository.isAudioDownload(fileName, mimeType)
+            val guessed = suggestedName?.takeIf { it.isNotBlank() }
+                ?: URLUtil.guessFileName(uri.toString(), contentDisposition, mimeType)
+            val isAudio = LocalMusicRepository.isAudioDownload(guessed, mimeType)
+            val fileName = if (isAudio) {
+                val ext = LocalMusicRepository.guessAudioExtension(guessed, mimeType)
+                LocalMusicRepository.sanitizeFileName(guessed, ext)
+            } else {
+                guessed
+            }
             val request = DownloadManager.Request(uri).apply {
                 setTitle(fileName)
                 setDescription(context.getString(R.string.app_name))
-                if (!mimeType.isNullOrBlank()) setMimeType(mimeType)
+                val resolvedMime = if (isAudio) {
+                    mimeType?.takeIf { it.startsWith("audio/") }
+                        ?: LocalMusicRepository.mimeForExtension(
+                            LocalMusicRepository.guessAudioExtension(fileName, mimeType),
+                        )
+                } else {
+                    mimeType
+                }
+                if (!resolvedMime.isNullOrBlank()) setMimeType(resolvedMime)
                 if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
                 val cookies = CookieManager.getInstance().getCookie(uri.toString())
                 if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
@@ -319,7 +383,8 @@ object WebViewConfigurator {
             }
             val dm = context.getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
             if (dm != null) {
-                dm.enqueue(request)
+                val downloadId = dm.enqueue(request)
+                callbacks.onDownloadEnqueued(downloadId, fileName, mimeType, isAudio, uri.toString())
                 callbacks.onDownloadEvent(
                     if (isAudio) R.string.download_audio_started else R.string.download_started,
                     fileName,

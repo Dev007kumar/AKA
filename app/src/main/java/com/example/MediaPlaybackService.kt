@@ -261,6 +261,67 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         offlinePlayer.cycleRepeatMode()
     }
 
+    fun playOfflineNext(track: LocalTrack) {
+        if (offlinePlayer.state.value.currentTrack == null) {
+            playOfflineQueue(listOf(track), 0)
+        } else {
+            offlinePlayer.playNext(track)
+        }
+    }
+
+    fun addOfflineToQueue(track: LocalTrack) {
+        if (offlinePlayer.state.value.currentTrack == null) {
+            playOfflineQueue(listOf(track), 0)
+        } else {
+            offlinePlayer.addToQueue(track)
+        }
+    }
+
+    fun moveOfflineQueueItem(fromIndex: Int, toIndex: Int) {
+        offlinePlayer.moveQueueItem(fromIndex, toIndex)
+    }
+
+    fun removeOfflineQueueItem(index: Int) {
+        offlinePlayer.removeFromQueue(index)
+    }
+
+    fun jumpToOfflineQueueIndex(index: Int) {
+        if (_activeSource.value != PlaybackSource.OFFLINE) {
+            commandListener?.onCommandPause()
+            _activeSource.value = PlaybackSource.OFFLINE
+        }
+        requestAudioFocus()
+        offlinePlayer.jumpToQueueIndex(index)
+    }
+
+    fun syncUpdatedTrackMetadata(updated: LocalTrack) {
+        offlinePlayer.syncUpdatedTrack(updated)
+        if (_activeSource.value == PlaybackSource.OFFLINE && offlinePlayer.state.value.currentTrack?.id == updated.id) {
+            _trackState.value = _trackState.value.copy(
+                title = updated.title,
+                artist = updated.artist,
+                album = updated.album,
+            )
+            syncMediaSessionAndNotification()
+        }
+    }
+
+    fun setPlaybackSpeed(speed: Float) {
+        offlinePlayer.setPlaybackSpeed(speed)
+    }
+
+    fun setEqualizerEnabled(enabled: Boolean) {
+        offlinePlayer.setEqualizerEnabled(enabled)
+    }
+
+    fun setEqualizerBandLevel(bandIndex: Int, levelMb: Int) {
+        offlinePlayer.setEqualizerBandLevel(bandIndex, levelMb)
+    }
+
+    fun applyEqualizerPreset(presetName: String) {
+        offlinePlayer.applyEqualizerPreset(presetName)
+    }
+
     // ---- OfflineAudioPlayer.Listener ----
 
     override fun onOfflineTrackStarted(track: LocalTrack) {

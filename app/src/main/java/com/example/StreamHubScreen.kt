@@ -31,6 +31,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileOpen
@@ -101,6 +102,7 @@ data class MainUiState(
     val isCurrentWebTrackFavorited: Boolean = false,
     val sleepTimerRemainingSeconds: Int? = null,
     val offlineTracks: List<LocalTrack> = emptyList(),
+    val downloadItems: List<DownloadQueueItem> = emptyList(),
     val playlists: List<Playlist> = emptyList(),
     val offlinePlayer: OfflinePlayerState = OfflinePlayerState(),
 )
@@ -118,16 +120,31 @@ fun StreamHubScreen(
     onSetSleepTimer: (Int) -> Unit,
     onCancelSleepTimer: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
+    onDownloadCurrentSong: () -> Unit,
     onImportAudio: () -> Unit,
     onScanDownloads: () -> Unit,
+    onCancelDownload: (DownloadQueueItem) -> Unit,
+    onRetryDownload: (DownloadQueueItem) -> Unit,
+    onRemoveDownload: (DownloadQueueItem) -> Unit,
+    onClearFinishedDownloads: () -> Unit,
     onPlayOfflineQueue: (List<LocalTrack>, Int) -> Unit,
     onShufflePlayOffline: (List<LocalTrack>) -> Unit,
+    onPlayNext: (LocalTrack) -> Unit,
+    onAddToQueue: (LocalTrack) -> Unit,
+    onMoveQueueItem: (Int, Int) -> Unit,
+    onRemoveQueueItem: (Int) -> Unit,
+    onJumpToQueueIndex: (Int) -> Unit,
+    onEditTrack: (LocalTrack, String, String, String) -> Unit,
     onToggleOfflinePlayPause: () -> Unit,
     onOfflineNext: () -> Unit,
     onOfflinePrevious: () -> Unit,
     onOfflineSeekTo: (Long) -> Unit,
     onToggleShuffle: () -> Unit,
     onCycleRepeat: () -> Unit,
+    onSelectSpeed: (Float) -> Unit,
+    onToggleEqualizer: (Boolean) -> Unit,
+    onSelectEqPreset: (String) -> Unit,
+    onEqBandLevelChanged: (Int, Int) -> Unit,
     onToggleFavoriteTrack: (LocalTrack) -> Unit,
     onRemoveOfflineTrack: (LocalTrack) -> Unit,
     onCreatePlaylist: (String) -> Unit,
@@ -137,12 +154,21 @@ fun StreamHubScreen(
     onAddTracksToPlaylist: (String, List<String>) -> Unit,
     onRemoveTrackFromPlaylist: (String, String) -> Unit,
     onOpenWebTrackInMusic: (LocalTrack) -> Unit,
+    onExportPlaylists: () -> Unit,
+    onImportPlaylists: () -> Unit,
 ) {
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showNowPlayingSheet by remember { mutableStateOf(false) }
+    var showUpNextSheet by remember { mutableStateOf(false) }
+    var showEffectsSheet by remember { mutableStateOf(false) }
+    var editTrackTarget by remember { mutableStateOf<LocalTrack?>(null) }
     var playlistTargetTrack by remember { mutableStateOf<LocalTrack?>(null) }
     var showQuickCreatePlaylist by remember { mutableStateOf(false) }
     var selectedPlaylistId by remember { mutableStateOf<String?>(null) }
+
+    val activeDownloadCount = remember(uiState.downloadItems) {
+        uiState.downloadItems.count { it.isActive }
+    }
 
     val favoriteIds = remember(uiState.playlists) {
         uiState.playlists.firstOrNull { it.isFavorites }?.trackIds?.toSet().orEmpty()
@@ -187,6 +213,7 @@ fun StreamHubScreen(
                             selectedTab = uiState.selectedTab,
                             isWebMusicPlaying = uiState.isMusicPlaying,
                             isOfflinePlaying = uiState.offlinePlayer.isPlaying,
+                            activeDownloadCount = activeDownloadCount,
                             onSelectTab = { tab ->
                                 if (tab == AppTab.PLAYLISTS && uiState.selectedTab == AppTab.PLAYLISTS) {
                                     selectedPlaylistId = null
@@ -208,6 +235,7 @@ fun StreamHubScreen(
                         selectedTab = uiState.selectedTab,
                         isWebMusicPlaying = uiState.isMusicPlaying,
                         isOfflinePlaying = uiState.offlinePlayer.isPlaying,
+                        activeDownloadCount = activeDownloadCount,
                         onSelectTab = { tab ->
                             if (tab == AppTab.PLAYLISTS && uiState.selectedTab == AppTab.PLAYLISTS) {
                                 selectedPlaylistId = null
@@ -235,6 +263,7 @@ fun StreamHubScreen(
                             onHome = onHomeActive,
                             onOpenSleepTimer = { showSleepTimerDialog = true },
                             onToggleFavoriteWebTrack = onToggleFavoriteWebTrack,
+                            onDownloadCurrentSong = onDownloadCurrentSong,
                             onImportAudio = onImportAudio,
                             onScanDownloads = onScanDownloads,
                             onEnterPip = onEnterPip,
@@ -273,13 +302,21 @@ fun StreamHubScreen(
                         if (uiState.selectedTab == AppTab.OFFLINE && showChrome) {
                             OfflineMusicScreen(
                                 tracks = uiState.offlineTracks,
+                                downloadItems = uiState.downloadItems,
                                 favoriteIds = favoriteIds,
                                 currentPlayingTrackId = uiState.offlinePlayer.currentTrack?.id,
                                 isOfflinePlaying = uiState.offlinePlayer.isPlaying,
                                 onPlayQueue = onPlayOfflineQueue,
                                 onShufflePlay = onShufflePlayOffline,
+                                onPlayNext = onPlayNext,
+                                onAddToQueue = onAddToQueue,
+                                onEditTrack = { track -> editTrackTarget = track },
                                 onImportAudio = onImportAudio,
                                 onScanDownloads = onScanDownloads,
+                                onCancelDownload = onCancelDownload,
+                                onRetryDownload = onRetryDownload,
+                                onRemoveDownload = onRemoveDownload,
+                                onClearFinishedDownloads = onClearFinishedDownloads,
                                 onToggleFavorite = onToggleFavoriteTrack,
                                 onAddToPlaylist = { track -> playlistTargetTrack = track },
                                 onRemoveTrack = onRemoveOfflineTrack,
@@ -304,6 +341,8 @@ fun StreamHubScreen(
                                 onPlayQueue = onPlayOfflineQueue,
                                 onShufflePlay = onShufflePlayOffline,
                                 onOpenWebTrackInMusic = onOpenWebTrackInMusic,
+                                onExportBackup = onExportPlaylists,
+                                onImportBackup = onImportPlaylists,
                             )
                         }
                     }
@@ -360,6 +399,48 @@ fun StreamHubScreen(
                 showNowPlayingSheet = false
                 showSleepTimerDialog = true
             },
+            onOpenQueue = {
+                showNowPlayingSheet = false
+                showUpNextSheet = true
+            },
+            onOpenEffects = {
+                showNowPlayingSheet = false
+                showEffectsSheet = true
+            },
+        )
+    }
+
+    if (showUpNextSheet) {
+        UpNextQueueSheet(
+            queue = uiState.offlinePlayer.queue,
+            currentIndex = uiState.offlinePlayer.currentIndex,
+            onJumpTo = onJumpToQueueIndex,
+            onMoveItem = onMoveQueueItem,
+            onRemoveItem = onRemoveQueueItem,
+            onDismiss = { showUpNextSheet = false },
+        )
+    }
+
+    if (showEffectsSheet) {
+        AudioEffectsSheet(
+            playbackSpeed = uiState.offlinePlayer.playbackSpeed,
+            equalizerState = uiState.offlinePlayer.equalizer,
+            onSelectSpeed = onSelectSpeed,
+            onToggleEqualizer = onToggleEqualizer,
+            onSelectPreset = onSelectEqPreset,
+            onBandLevelChanged = onEqBandLevelChanged,
+            onDismiss = { showEffectsSheet = false },
+        )
+    }
+
+    editTrackTarget?.let { target ->
+        EditTrackMetadataDialog(
+            track = target,
+            onSave = { title, artist, album ->
+                onEditTrack(target, title, artist, album)
+                editTrackTarget = null
+            },
+            onDismiss = { editTrackTarget = null },
         )
     }
 
@@ -403,6 +484,7 @@ private fun StreamHubTopBar(
     onHome: () -> Unit,
     onOpenSleepTimer: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
+    onDownloadCurrentSong: () -> Unit,
     onImportAudio: () -> Unit,
     onScanDownloads: () -> Unit,
     onEnterPip: () -> Unit,
@@ -455,8 +537,19 @@ private fun StreamHubTopBar(
                     )
                 }
 
-                // Favorite current web music track into Favorites playlist
+                // Download & Favorite actions for the current web music song
                 if (selectedTab == AppTab.MUSIC) {
+                    IconButton(
+                        onClick = onDownloadCurrentSong,
+                        modifier = Modifier.testTag("music_download_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Download,
+                            contentDescription = stringResource(R.string.action_download_song),
+                            tint = MaterialTheme.colorScheme.secondary,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                     IconButton(
                         onClick = onToggleFavoriteWebTrack,
                         modifier = Modifier.testTag("music_favorite_button"),
@@ -609,6 +702,7 @@ private fun StreamHubBottomBar(
     selectedTab: AppTab,
     isWebMusicPlaying: Boolean,
     isOfflinePlaying: Boolean,
+    activeDownloadCount: Int,
     onSelectTab: (AppTab) -> Unit,
 ) {
     NavigationBar(
@@ -619,7 +713,8 @@ private fun StreamHubBottomBar(
         AppTab.entries.forEach { tab ->
             val selected = tab == selectedTab
             val label = stringResource(tab.titleRes)
-            val showDot = !selected && (
+            val showDownloadBadge = tab == AppTab.OFFLINE && activeDownloadCount > 0
+            val showDot = !selected && !showDownloadBadge && (
                 (tab == AppTab.MUSIC && isWebMusicPlaying) ||
                     (tab == AppTab.OFFLINE && isOfflinePlaying)
                 )
@@ -630,7 +725,23 @@ private fun StreamHubBottomBar(
                 icon = {
                     Box {
                         Icon(imageVector = tabIcon(tab, selected), contentDescription = label)
-                        if (showDot) {
+                        if (showDownloadBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .align(Alignment.TopEnd),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (activeDownloadCount > 9) "9+" else activeDownloadCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        } else if (showDot) {
                             Box(
                                 modifier = Modifier
                                     .size(8.dp)
@@ -666,6 +777,7 @@ private fun StreamHubNavRail(
     selectedTab: AppTab,
     isWebMusicPlaying: Boolean,
     isOfflinePlaying: Boolean,
+    activeDownloadCount: Int,
     onSelectTab: (AppTab) -> Unit,
 ) {
     NavigationRail(
@@ -676,7 +788,8 @@ private fun StreamHubNavRail(
         AppTab.entries.forEach { tab ->
             val selected = tab == selectedTab
             val label = stringResource(tab.titleRes)
-            val showDot = !selected && (
+            val showDownloadBadge = tab == AppTab.OFFLINE && activeDownloadCount > 0
+            val showDot = !selected && !showDownloadBadge && (
                 (tab == AppTab.MUSIC && isWebMusicPlaying) ||
                     (tab == AppTab.OFFLINE && isOfflinePlaying)
                 )
@@ -687,7 +800,23 @@ private fun StreamHubNavRail(
                 icon = {
                     Box {
                         Icon(imageVector = tabIcon(tab, selected), contentDescription = label)
-                        if (showDot) {
+                        if (showDownloadBadge) {
+                            Box(
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clip(CircleShape)
+                                    .background(MaterialTheme.colorScheme.primary)
+                                    .align(Alignment.TopEnd),
+                                contentAlignment = Alignment.Center,
+                            ) {
+                                Text(
+                                    text = if (activeDownloadCount > 9) "9+" else activeDownloadCount.toString(),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White,
+                                    fontWeight = FontWeight.Bold,
+                                )
+                            }
+                        } else if (showDot) {
                             Box(
                                 modifier = Modifier
                                     .size(8.dp)

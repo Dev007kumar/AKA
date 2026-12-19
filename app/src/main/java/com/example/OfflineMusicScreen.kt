@@ -17,13 +17,20 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
+import androidx.compose.material.icons.automirrored.filled.PlaylistPlay
+import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.DownloadDone
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.MoreVert
@@ -37,6 +44,7 @@ import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -70,22 +78,31 @@ import androidx.compose.ui.unit.dp
 @Composable
 fun OfflineMusicScreen(
     tracks: List<LocalTrack>,
+    downloadItems: List<DownloadQueueItem>,
     favoriteIds: Set<String>,
     currentPlayingTrackId: String?,
     isOfflinePlaying: Boolean,
     onPlayQueue: (List<LocalTrack>, Int) -> Unit,
     onShufflePlay: (List<LocalTrack>) -> Unit,
+    onPlayNext: (LocalTrack) -> Unit,
+    onAddToQueue: (LocalTrack) -> Unit,
+    onEditTrack: (LocalTrack) -> Unit,
     onImportAudio: () -> Unit,
     onScanDownloads: () -> Unit,
+    onCancelDownload: (DownloadQueueItem) -> Unit,
+    onRetryDownload: (DownloadQueueItem) -> Unit,
+    onRemoveDownload: (DownloadQueueItem) -> Unit,
+    onClearFinishedDownloads: () -> Unit,
     onToggleFavorite: (LocalTrack) -> Unit,
     onAddToPlaylist: (LocalTrack) -> Unit,
     onRemoveTrack: (LocalTrack) -> Unit,
 ) {
     val offlineTracks = remember(tracks) { tracks.filter { it.isPlayableOffline } }
     var searchQuery by remember { mutableStateOf("") }
+    var sortMode by remember { mutableStateOf(OfflineSortMode.RECENT) }
 
-    val filteredTracks = remember(offlineTracks, searchQuery) {
-        if (searchQuery.isBlank()) {
+    val filteredTracks = remember(offlineTracks, searchQuery, sortMode) {
+        val base = if (searchQuery.isBlank()) {
             offlineTracks
         } else {
             val q = searchQuery.trim().lowercase()
@@ -95,13 +112,37 @@ fun OfflineMusicScreen(
                     it.album.lowercase().contains(q)
             }
         }
+        when (sortMode) {
+            OfflineSortMode.RECENT -> base.sortedByDescending { it.addedAtMs }
+            OfflineSortMode.TITLE -> base.sortedBy { it.title.lowercase() }
+            OfflineSortMode.ARTIST -> base.sortedBy { it.artist.lowercase() }
+            OfflineSortMode.DURATION -> base.sortedByDescending { it.durationMs }
+        }
     }
 
     if (offlineTracks.isEmpty()) {
-        OfflineEmptyState(
-            onImportAudio = onImportAudio,
-            onScanDownloads = onScanDownloads,
-        )
+        Column(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp),
+        ) {
+            if (downloadItems.isNotEmpty()) {
+                DownloadQueueSection(
+                    items = downloadItems,
+                    onCancel = onCancelDownload,
+                    onRetry = onRetryDownload,
+                    onRemove = onRemoveDownload,
+                    onClearFinished = onClearFinishedDownloads,
+                )
+            }
+            OfflineEmptyState(
+                onImportAudio = onImportAudio,
+                onScanDownloads = onScanDownloads,
+            )
+        }
         return
     }
 
@@ -115,6 +156,17 @@ fun OfflineMusicScreen(
             contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
         ) {
+            if (downloadItems.isNotEmpty()) {
+                item(key = "download_queue") {
+                    DownloadQueueSection(
+                        items = downloadItems,
+                        onCancel = onCancelDownload,
+                        onRetry = onRetryDownload,
+                        onRemove = onRemoveDownload,
+                        onClearFinished = onClearFinishedDownloads,
+                    )
+                }
+            }
             item(key = "header_controls") {
                 Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
                     // Summary + Import/Scan header card
@@ -230,6 +282,24 @@ fun OfflineMusicScreen(
                             .fillMaxWidth()
                             .testTag("offline_search_input"),
                     )
+
+                    // Sort chips
+                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        items(OfflineSortMode.entries) { mode ->
+                            val labelRes = when (mode) {
+                                OfflineSortMode.RECENT -> R.string.sort_recent
+                                OfflineSortMode.TITLE -> R.string.sort_title
+                                OfflineSortMode.ARTIST -> R.string.sort_artist
+                                OfflineSortMode.DURATION -> R.string.sort_duration
+                            }
+                            FilterChip(
+                                selected = sortMode == mode,
+                                onClick = { sortMode = mode },
+                                label = { Text(stringResource(labelRes)) },
+                                modifier = Modifier.testTag("offline_sort_${mode.name.lowercase()}"),
+                            )
+                        }
+                    }
                 }
             }
 
@@ -255,6 +325,9 @@ fun OfflineMusicScreen(
                         isPlaying = isCurrent && isOfflinePlaying,
                         isFavorite = isFav,
                         onClick = { onPlayQueue(filteredTracks, index) },
+                        onPlayNext = { onPlayNext(track) },
+                        onAddToQueue = { onAddToQueue(track) },
+                        onEditInfo = { onEditTrack(track) },
                         onToggleFavorite = { onToggleFavorite(track) },
                         onAddToPlaylist = { onAddToPlaylist(track) },
                         onRemove = { onRemoveTrack(track) },
@@ -272,6 +345,9 @@ private fun OfflineTrackRow(
     isPlaying: Boolean,
     isFavorite: Boolean,
     onClick: () -> Unit,
+    onPlayNext: () -> Unit,
+    onAddToQueue: () -> Unit,
+    onEditInfo: () -> Unit,
     onToggleFavorite: () -> Unit,
     onAddToPlaylist: () -> Unit,
     onRemove: () -> Unit,
@@ -369,6 +445,30 @@ private fun OfflineTrackRow(
                     onDismissRequest = { menuExpanded = false },
                 ) {
                     DropdownMenuItem(
+                        text = { Text(stringResource(R.string.action_play_next)) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistPlay, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onPlayNext()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.action_add_to_queue)) },
+                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.QueueMusic, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onAddToQueue()
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text(stringResource(R.string.action_edit_info)) },
+                        leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onEditInfo()
+                        },
+                    )
+                    DropdownMenuItem(
                         text = { Text(stringResource(R.string.action_add_to_playlist)) },
                         leadingIcon = { Icon(Icons.AutoMirrored.Filled.PlaylistAdd, contentDescription = null) },
                         onClick = {
@@ -397,9 +497,8 @@ private fun OfflineEmptyState(
 ) {
     Box(
         modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(24.dp),
+            .fillMaxWidth()
+            .padding(horizontal = 8.dp, vertical = 24.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
