@@ -5,16 +5,20 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
@@ -53,6 +57,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateListOf
@@ -107,121 +112,210 @@ fun PlaylistsScreen(
 
     val activePlaylist = selectedPlaylistId?.let { id -> playlists.firstOrNull { it.id == id } }
 
-    if (activePlaylist != null) {
-        BackHandler { onSelectPlaylist(null) }
-        val resolvedTracks = remember(activePlaylist, trackById) {
-            activePlaylist.trackIds.mapNotNull { trackById[it] }
+    BoxWithConstraints(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(MaterialTheme.colorScheme.background),
+        contentAlignment = Alignment.TopCenter,
+    ) {
+        val isSplitPane = maxWidth >= 720.dp
+        val horizontalPadding = when {
+            maxWidth >= 600.dp -> 24.dp
+            maxWidth < 360.dp -> 12.dp
+            else -> 16.dp
         }
-        val playableTracks = remember(resolvedTracks) { resolvedTracks.filter { it.isPlayableOffline } }
-        PlaylistDetailView(
-            playlist = activePlaylist,
-            tracks = resolvedTracks,
-            playableCount = playableTracks.size,
-            favoriteIds = favoriteIds,
-            currentPlayingTrackId = currentPlayingTrackId,
-            isOfflinePlaying = isOfflinePlaying,
-            onBack = { onSelectPlaylist(null) },
-            onPlayAll = {
-                if (playableTracks.isNotEmpty()) onPlayQueue(playableTracks, 0)
-            },
-            onShuffle = {
-                if (playableTracks.isNotEmpty()) onShufflePlay(playableTracks)
-            },
-            onAddSongs = { addTracksTarget = activePlaylist },
-            onTrackClick = { track ->
-                if (track.isWebBookmark) {
-                    onOpenWebTrackInMusic(track)
-                } else {
-                    val idx = playableTracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
-                    onPlayQueue(playableTracks, idx)
-                }
-            },
-            onToggleFavorite = onToggleFavorite,
-            onRemoveFromPlaylist = { track ->
-                onRemoveTrackFromPlaylist(activePlaylist.id, track.id)
-            },
-        )
-    } else {
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp),
-        ) {
-            item(key = "create_playlist_cta") {
-                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Button(
-                        onClick = { showCreateDialog = true },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(50.dp)
-                            .testTag("playlists_create_button"),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = MaterialTheme.colorScheme.primary,
-                            contentColor = Color.White,
-                        ),
-                    ) {
-                        Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(20.dp))
-                        Spacer(modifier = Modifier.width(8.dp))
-                        Text(stringResource(R.string.action_new_playlist))
-                    }
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    ) {
-                        OutlinedButton(
-                            onClick = onExportBackup,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("playlists_export_button"),
-                            shape = RoundedCornerShape(14.dp),
-                        ) {
-                            Icon(Icons.Filled.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.action_export_playlists),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                        OutlinedButton(
-                            onClick = onImportBackup,
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(48.dp)
-                                .testTag("playlists_import_button"),
-                            shape = RoundedCornerShape(14.dp),
-                        ) {
-                            Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text(
-                                text = stringResource(R.string.action_import_playlists),
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis,
-                            )
-                        }
-                    }
-                }
-            }
+        val panePlaylist = activePlaylist ?: if (isSplitPane) playlists.firstOrNull() else null
 
-            items(playlists, key = { it.id }) { playlist ->
-                val resolved = playlist.trackIds.mapNotNull { trackById[it] }
-                val playable = resolved.filter { it.isPlayableOffline }
-                PlaylistCard(
-                    playlist = playlist,
-                    trackCount = resolved.size,
-                    playableCount = playable.size,
-                    onClick = { onSelectPlaylist(playlist.id) },
-                    onPlay = {
-                        if (playable.isNotEmpty()) onPlayQueue(playable, 0)
-                    },
-                    onRename = { renameTarget = playlist },
-                    onDelete = { deleteTarget = playlist },
-                )
+        val listContent: @Composable (Modifier, String?) -> Unit = { listModifier, highlightedId ->
+            LazyColumn(
+                modifier = listModifier,
+                contentPadding = PaddingValues(
+                    start = horizontalPadding,
+                    end = horizontalPadding,
+                    top = 12.dp,
+                    bottom = 24.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item(key = "create_playlist_cta") {
+                    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                        Button(
+                            onClick = { showCreateDialog = true },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(50.dp)
+                                .testTag("playlists_create_button"),
+                            shape = RoundedCornerShape(14.dp),
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = MaterialTheme.colorScheme.primary,
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(20.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.action_new_playlist),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            OutlinedButton(
+                                onClick = onExportBackup,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("playlists_export_button"),
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                Icon(Icons.Filled.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.action_export_playlists),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                            OutlinedButton(
+                                onClick = onImportBackup,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("playlists_import_button"),
+                                shape = RoundedCornerShape(14.dp),
+                            ) {
+                                Icon(Icons.Filled.FileDownload, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(
+                                    text = stringResource(R.string.action_import_playlists),
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                )
+                            }
+                        }
+                    }
+                }
+
+                items(playlists, key = { it.id }) { playlist ->
+                    val resolved = playlist.trackIds.mapNotNull { trackById[it] }
+                    val playable = resolved.filter { it.isPlayableOffline }
+                    PlaylistCard(
+                        playlist = playlist,
+                        trackCount = resolved.size,
+                        playableCount = playable.size,
+                        isSelected = highlightedId == playlist.id,
+                        onClick = { onSelectPlaylist(playlist.id) },
+                        onPlay = {
+                            if (playable.isNotEmpty()) onPlayQueue(playable, 0)
+                        },
+                        onRename = { renameTarget = playlist },
+                        onDelete = { deleteTarget = playlist },
+                    )
+                }
             }
+        }
+
+        if (isSplitPane) {
+            Row(modifier = Modifier.fillMaxSize()) {
+                listContent(
+                    Modifier
+                        .weight(0.40f)
+                        .fillMaxHeight(),
+                    panePlaylist?.id,
+                )
+                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
+                Box(
+                    modifier = Modifier
+                        .weight(0.60f)
+                        .fillMaxHeight(),
+                ) {
+                    if (panePlaylist != null) {
+                        val resolvedTracks = remember(panePlaylist, trackById) {
+                            panePlaylist.trackIds.mapNotNull { trackById[it] }
+                        }
+                        val playableTracks = remember(resolvedTracks) { resolvedTracks.filter { it.isPlayableOffline } }
+                        PlaylistDetailView(
+                            playlist = panePlaylist,
+                            tracks = resolvedTracks,
+                            playableCount = playableTracks.size,
+                            favoriteIds = favoriteIds,
+                            currentPlayingTrackId = currentPlayingTrackId,
+                            isOfflinePlaying = isOfflinePlaying,
+                            showBackButton = false,
+                            horizontalPadding = horizontalPadding,
+                            onBack = { onSelectPlaylist(null) },
+                            onPlayAll = {
+                                if (playableTracks.isNotEmpty()) onPlayQueue(playableTracks, 0)
+                            },
+                            onShuffle = {
+                                if (playableTracks.isNotEmpty()) onShufflePlay(playableTracks)
+                            },
+                            onAddSongs = { addTracksTarget = panePlaylist },
+                            onTrackClick = { track ->
+                                if (track.isWebBookmark) {
+                                    onOpenWebTrackInMusic(track)
+                                } else {
+                                    val idx = playableTracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+                                    onPlayQueue(playableTracks, idx)
+                                }
+                            },
+                            onToggleFavorite = onToggleFavorite,
+                            onRemoveFromPlaylist = { track ->
+                                onRemoveTrackFromPlaylist(panePlaylist.id, track.id)
+                            },
+                        )
+                    }
+                }
+            }
+        } else if (activePlaylist != null) {
+            BackHandler { onSelectPlaylist(null) }
+            val resolvedTracks = remember(activePlaylist, trackById) {
+                activePlaylist.trackIds.mapNotNull { trackById[it] }
+            }
+            val playableTracks = remember(resolvedTracks) { resolvedTracks.filter { it.isPlayableOffline } }
+            PlaylistDetailView(
+                playlist = activePlaylist,
+                tracks = resolvedTracks,
+                playableCount = playableTracks.size,
+                favoriteIds = favoriteIds,
+                currentPlayingTrackId = currentPlayingTrackId,
+                isOfflinePlaying = isOfflinePlaying,
+                showBackButton = true,
+                horizontalPadding = horizontalPadding,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 680.dp),
+                onBack = { onSelectPlaylist(null) },
+                onPlayAll = {
+                    if (playableTracks.isNotEmpty()) onPlayQueue(playableTracks, 0)
+                },
+                onShuffle = {
+                    if (playableTracks.isNotEmpty()) onShufflePlay(playableTracks)
+                },
+                onAddSongs = { addTracksTarget = activePlaylist },
+                onTrackClick = { track ->
+                    if (track.isWebBookmark) {
+                        onOpenWebTrackInMusic(track)
+                    } else {
+                        val idx = playableTracks.indexOfFirst { it.id == track.id }.coerceAtLeast(0)
+                        onPlayQueue(playableTracks, idx)
+                    }
+                },
+                onToggleFavorite = onToggleFavorite,
+                onRemoveFromPlaylist = { track ->
+                    onRemoveTrackFromPlaylist(activePlaylist.id, track.id)
+                },
+            )
+        } else {
+            listContent(
+                Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 680.dp),
+                null,
+            )
         }
     }
 
@@ -297,6 +391,7 @@ private fun PlaylistCard(
     playlist: Playlist,
     trackCount: Int,
     playableCount: Int,
+    isSelected: Boolean = false,
     onClick: () -> Unit,
     onPlay: () -> Unit,
     onRename: () -> Unit,
@@ -317,8 +412,12 @@ private fun PlaylistCard(
 
     Surface(
         shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        tonalElevation = 2.dp,
+        color = if (isSelected && !playlist.isFavorites) {
+            MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.55f)
+        } else {
+            MaterialTheme.colorScheme.surfaceContainer
+        },
+        tonalElevation = if (isSelected) 4.dp else 2.dp,
         modifier = Modifier
             .fillMaxWidth()
             .clip(RoundedCornerShape(18.dp))
@@ -439,6 +538,9 @@ private fun PlaylistDetailView(
     favoriteIds: Set<String>,
     currentPlayingTrackId: String?,
     isOfflinePlaying: Boolean,
+    showBackButton: Boolean = true,
+    horizontalPadding: androidx.compose.ui.unit.Dp = 16.dp,
+    modifier: Modifier = Modifier.fillMaxSize(),
     onBack: () -> Unit,
     onPlayAll: () -> Unit,
     onShuffle: () -> Unit,
@@ -448,10 +550,8 @@ private fun PlaylistDetailView(
     onRemoveFromPlaylist: (LocalTrack) -> Unit,
 ) {
     LazyColumn(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background),
-        contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+        modifier = modifier.background(MaterialTheme.colorScheme.background),
+        contentPadding = PaddingValues(start = horizontalPadding, end = horizontalPadding, top = 8.dp, bottom = 24.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp),
     ) {
         item(key = "detail_header") {
@@ -460,16 +560,18 @@ private fun PlaylistDetailView(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    IconButton(
-                        onClick = onBack,
-                        modifier = Modifier.testTag("playlist_detail_back"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.ArrowBack,
-                            contentDescription = stringResource(R.string.action_back),
-                        )
+                    if (showBackButton) {
+                        IconButton(
+                            onClick = onBack,
+                            modifier = Modifier.testTag("playlist_detail_back"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.ArrowBack,
+                                contentDescription = stringResource(R.string.action_back),
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(4.dp))
                     }
-                    Spacer(modifier = Modifier.width(4.dp))
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = playlist.name,
@@ -509,7 +611,11 @@ private fun PlaylistDetailView(
                         ) {
                             Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.action_play_all))
+                            Text(
+                                text = stringResource(R.string.action_play_all),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                         FilledTonalButton(
                             onClick = onShuffle,
@@ -521,7 +627,11 @@ private fun PlaylistDetailView(
                         ) {
                             Icon(Icons.Filled.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
                             Spacer(modifier = Modifier.width(6.dp))
-                            Text(stringResource(R.string.action_shuffle))
+                            Text(
+                                text = stringResource(R.string.action_shuffle),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
                         }
                     }
                 }
@@ -536,7 +646,11 @@ private fun PlaylistDetailView(
                 ) {
                     Icon(Icons.Filled.Add, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(modifier = Modifier.width(6.dp))
-                    Text(stringResource(R.string.action_add_tracks))
+                    Text(
+                        text = stringResource(R.string.action_add_tracks),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
                 }
             }
         }
@@ -736,7 +850,7 @@ private fun AddTracksPickerDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(260.dp),
+                        .heightIn(max = 280.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     items(candidates, key = { it.id }) { track ->

@@ -5,6 +5,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
@@ -69,6 +70,7 @@ import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 
 /**
@@ -120,218 +122,348 @@ fun OfflineMusicScreen(
         }
     }
 
-    if (offlineTracks.isEmpty()) {
-        Column(
-            modifier = Modifier
-                .fillMaxSize()
-                .background(MaterialTheme.colorScheme.background)
-                .verticalScroll(rememberScrollState())
-                .padding(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(16.dp),
-        ) {
-            if (downloadItems.isNotEmpty()) {
-                DownloadQueueSection(
-                    items = downloadItems,
-                    onCancel = onCancelDownload,
-                    onRetry = onRetryDownload,
-                    onRemove = onRemoveDownload,
-                    onClearFinished = onClearFinishedDownloads,
-                )
-            }
-            OfflineEmptyState(
-                onImportAudio = onImportAudio,
-                onScanDownloads = onScanDownloads,
-            )
-        }
-        return
-    }
-
-    Column(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
             .background(MaterialTheme.colorScheme.background),
+        contentAlignment = Alignment.TopCenter,
     ) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 12.dp, bottom = 24.dp),
-            verticalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-            if (downloadItems.isNotEmpty()) {
-                item(key = "download_queue") {
-                    DownloadQueueSection(
-                        items = downloadItems,
-                        onCancel = onCancelDownload,
-                        onRetry = onRetryDownload,
-                        onRemove = onRemoveDownload,
-                        onClearFinished = onClearFinishedDownloads,
+        val isTwoColumn = maxWidth >= 600.dp
+        val isShortScreen = maxHeight < 560.dp
+        val horizontalPadding = when {
+            maxWidth >= 600.dp -> 24.dp
+            maxWidth < 360.dp -> 12.dp
+            else -> 16.dp
+        }
+
+        if (offlineTracks.isEmpty()) {
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = horizontalPadding, vertical = 12.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(16.dp),
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .widthIn(max = 720.dp),
+                    verticalArrangement = Arrangement.spacedBy(16.dp),
+                ) {
+                    if (downloadItems.isNotEmpty()) {
+                        DownloadQueueSection(
+                            items = downloadItems,
+                            onCancel = onCancelDownload,
+                            onRetry = onRetryDownload,
+                            onRemove = onRemoveDownload,
+                            onClearFinished = onClearFinishedDownloads,
+                        )
+                    }
+                    OfflineEmptyState(
+                        imageSize = if (isShortScreen) 130.dp else 180.dp,
+                        onImportAudio = onImportAudio,
+                        onScanDownloads = onScanDownloads,
                     )
                 }
             }
-            item(key = "header_controls") {
-                Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                    // Summary + Import/Scan header card
-                    Surface(
-                        shape = RoundedCornerShape(18.dp),
-                        color = MaterialTheme.colorScheme.surfaceContainer,
-                        tonalElevation = 2.dp,
-                        modifier = Modifier.fillMaxWidth(),
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(16.dp),
-                            verticalArrangement = Arrangement.spacedBy(12.dp),
+        } else {
+            LazyColumn(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .widthIn(max = 960.dp),
+                contentPadding = PaddingValues(
+                    start = horizontalPadding,
+                    end = horizontalPadding,
+                    top = 12.dp,
+                    bottom = 24.dp,
+                ),
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+            ) {
+                if (downloadItems.isNotEmpty()) {
+                    item(key = "download_queue") {
+                        DownloadQueueSection(
+                            items = downloadItems,
+                            onCancel = onCancelDownload,
+                            onRetry = onRetryDownload,
+                            onRemove = onRemoveDownload,
+                            onClearFinished = onClearFinishedDownloads,
+                        )
+                    }
+                }
+                item(key = "header_controls") {
+                    Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        // Summary + Import/Scan header card
+                        Surface(
+                            shape = RoundedCornerShape(18.dp),
+                            color = MaterialTheme.colorScheme.surfaceContainer,
+                            tonalElevation = 2.dp,
+                            modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                verticalAlignment = Alignment.CenterVertically,
+                            Column(
+                                modifier = Modifier.padding(16.dp),
+                                verticalArrangement = Arrangement.spacedBy(12.dp),
                             ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = if (offlineTracks.size == 1) {
-                                            stringResource(R.string.offline_single_track)
-                                        } else {
-                                            stringResource(R.string.offline_track_count, offlineTracks.size)
-                                        },
-                                        style = MaterialTheme.typography.titleMedium,
-                                        color = MaterialTheme.colorScheme.onSurface,
-                                    )
-                                    Text(
-                                        text = stringResource(R.string.offline_header_subtitle),
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    )
-                                }
-                                IconButton(
-                                    onClick = onScanDownloads,
-                                    modifier = Modifier.testTag("offline_scan_button"),
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    verticalAlignment = Alignment.CenterVertically,
                                 ) {
-                                    Icon(
-                                        imageVector = Icons.Filled.Sync,
-                                        contentDescription = stringResource(R.string.action_scan_downloads),
-                                        tint = MaterialTheme.colorScheme.secondary,
-                                    )
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = if (offlineTracks.size == 1) {
+                                                stringResource(R.string.offline_single_track)
+                                            } else {
+                                                stringResource(R.string.offline_track_count, offlineTracks.size)
+                                            },
+                                            style = MaterialTheme.typography.titleMedium,
+                                            color = MaterialTheme.colorScheme.onSurface,
+                                        )
+                                        Text(
+                                            text = stringResource(R.string.offline_header_subtitle),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = onScanDownloads,
+                                        modifier = Modifier.testTag("offline_scan_button"),
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Sync,
+                                            contentDescription = stringResource(R.string.action_scan_downloads),
+                                            tint = MaterialTheme.colorScheme.secondary,
+                                        )
+                                    }
+                                }
+                                if (isTwoColumn) {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Button(
+                                            onClick = { onPlayQueue(filteredTracks, 0) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("offline_play_all_button"),
+                                            shape = RoundedCornerShape(14.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.primary,
+                                                contentColor = Color.White,
+                                            ),
+                                        ) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.action_play_all),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { onShufflePlay(filteredTracks) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("offline_shuffle_button"),
+                                            shape = RoundedCornerShape(14.dp),
+                                        ) {
+                                            Icon(Icons.Filled.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.action_shuffle),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        OutlinedButton(
+                                            onClick = onImportAudio,
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("offline_import_button"),
+                                            shape = RoundedCornerShape(14.dp),
+                                        ) {
+                                            Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.action_import_audio),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                } else {
+                                    Row(
+                                        modifier = Modifier.fillMaxWidth(),
+                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                    ) {
+                                        Button(
+                                            onClick = { onPlayQueue(filteredTracks, 0) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("offline_play_all_button"),
+                                            shape = RoundedCornerShape(14.dp),
+                                            colors = ButtonDefaults.buttonColors(
+                                                containerColor = MaterialTheme.colorScheme.primary,
+                                                contentColor = Color.White,
+                                            ),
+                                        ) {
+                                            Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.action_play_all),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                        FilledTonalButton(
+                                            onClick = { onShufflePlay(filteredTracks) },
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .height(48.dp)
+                                                .testTag("offline_shuffle_button"),
+                                            shape = RoundedCornerShape(14.dp),
+                                        ) {
+                                            Icon(Icons.Filled.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
+                                            Spacer(modifier = Modifier.width(6.dp))
+                                            Text(
+                                                text = stringResource(R.string.action_shuffle),
+                                                maxLines = 1,
+                                                overflow = TextOverflow.Ellipsis,
+                                            )
+                                        }
+                                    }
+                                    OutlinedButton(
+                                        onClick = onImportAudio,
+                                        modifier = Modifier
+                                            .fillMaxWidth()
+                                            .height(48.dp)
+                                            .testTag("offline_import_button"),
+                                        shape = RoundedCornerShape(14.dp),
+                                    ) {
+                                        Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                                        Spacer(modifier = Modifier.width(8.dp))
+                                        Text(
+                                            text = stringResource(R.string.action_import_audio),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis,
+                                        )
+                                    }
                                 }
                             }
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(10.dp),
-                            ) {
-                                Button(
-                                    onClick = { onPlayQueue(filteredTracks, 0) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("offline_play_all_button"),
-                                    shape = RoundedCornerShape(14.dp),
-                                    colors = ButtonDefaults.buttonColors(
-                                        containerColor = MaterialTheme.colorScheme.primary,
-                                        contentColor = Color.White,
-                                    ),
-                                ) {
-                                    Icon(Icons.Filled.PlayArrow, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(stringResource(R.string.action_play_all))
+                        }
+
+                        // Search bar
+                        OutlinedTextField(
+                            value = searchQuery,
+                            onValueChange = { searchQuery = it },
+                            placeholder = { Text(stringResource(R.string.offline_search_hint)) },
+                            leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
+                            trailingIcon = {
+                                if (searchQuery.isNotEmpty()) {
+                                    IconButton(onClick = { searchQuery = "" }) {
+                                        Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.action_close))
+                                    }
                                 }
-                                FilledTonalButton(
-                                    onClick = { onShufflePlay(filteredTracks) },
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                        .testTag("offline_shuffle_button"),
-                                    shape = RoundedCornerShape(14.dp),
-                                ) {
-                                    Icon(Icons.Filled.Shuffle, contentDescription = null, modifier = Modifier.size(18.dp))
-                                    Spacer(modifier = Modifier.width(6.dp))
-                                    Text(stringResource(R.string.action_shuffle))
+                            },
+                            singleLine = true,
+                            shape = RoundedCornerShape(14.dp),
+                            colors = OutlinedTextFieldDefaults.colors(
+                                focusedBorderColor = MaterialTheme.colorScheme.primary,
+                                unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
+                            ),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("offline_search_input"),
+                        )
+
+                        // Sort chips
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(OfflineSortMode.entries) { mode ->
+                                val labelRes = when (mode) {
+                                    OfflineSortMode.RECENT -> R.string.sort_recent
+                                    OfflineSortMode.TITLE -> R.string.sort_title
+                                    OfflineSortMode.ARTIST -> R.string.sort_artist
+                                    OfflineSortMode.DURATION -> R.string.sort_duration
                                 }
-                            }
-                            OutlinedButton(
-                                onClick = onImportAudio,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(48.dp)
-                                    .testTag("offline_import_button"),
-                                shape = RoundedCornerShape(14.dp),
-                            ) {
-                                Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(8.dp))
-                                Text(stringResource(R.string.action_import_audio))
+                                FilterChip(
+                                    selected = sortMode == mode,
+                                    onClick = { sortMode = mode },
+                                    label = { Text(stringResource(labelRes)) },
+                                    modifier = Modifier.testTag("offline_sort_${mode.name.lowercase()}"),
+                                )
                             }
                         }
                     }
+                }
 
-                    // Search bar
-                    OutlinedTextField(
-                        value = searchQuery,
-                        onValueChange = { searchQuery = it },
-                        placeholder = { Text(stringResource(R.string.offline_search_hint)) },
-                        leadingIcon = { Icon(Icons.Filled.Search, contentDescription = null) },
-                        trailingIcon = {
-                            if (searchQuery.isNotEmpty()) {
-                                IconButton(onClick = { searchQuery = "" }) {
-                                    Icon(Icons.Filled.Close, contentDescription = stringResource(R.string.action_close))
+                if (filteredTracks.isEmpty()) {
+                    item(key = "no_results") {
+                        Text(
+                            text = stringResource(R.string.offline_no_search_results),
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            textAlign = TextAlign.Center,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(vertical = 32.dp),
+                        )
+                    }
+                } else if (isTwoColumn) {
+                    val trackRows = filteredTracks.chunked(2)
+                    itemsIndexed(
+                        items = trackRows,
+                        key = { _, pair -> pair.joinToString("_") { it.id } },
+                    ) { rowIndex, pair ->
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        ) {
+                            pair.forEachIndexed { colIndex, track ->
+                                val originalIndex = rowIndex * 2 + colIndex
+                                val isCurrent = track.id == currentPlayingTrackId
+                                val isFav = track.id in favoriteIds
+                                Box(modifier = Modifier.weight(1f)) {
+                                    OfflineTrackRow(
+                                        track = track,
+                                        isCurrent = isCurrent,
+                                        isPlaying = isCurrent && isOfflinePlaying,
+                                        isFavorite = isFav,
+                                        onClick = { onPlayQueue(filteredTracks, originalIndex) },
+                                        onPlayNext = { onPlayNext(track) },
+                                        onAddToQueue = { onAddToQueue(track) },
+                                        onEditInfo = { onEditTrack(track) },
+                                        onToggleFavorite = { onToggleFavorite(track) },
+                                        onAddToPlaylist = { onAddToPlaylist(track) },
+                                        onRemove = { onRemoveTrack(track) },
+                                    )
                                 }
                             }
-                        },
-                        singleLine = true,
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = MaterialTheme.colorScheme.primary,
-                            unfocusedBorderColor = MaterialTheme.colorScheme.outline.copy(alpha = 0.6f),
-                        ),
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .testTag("offline_search_input"),
-                    )
-
-                    // Sort chips
-                    LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        items(OfflineSortMode.entries) { mode ->
-                            val labelRes = when (mode) {
-                                OfflineSortMode.RECENT -> R.string.sort_recent
-                                OfflineSortMode.TITLE -> R.string.sort_title
-                                OfflineSortMode.ARTIST -> R.string.sort_artist
-                                OfflineSortMode.DURATION -> R.string.sort_duration
+                            if (pair.size == 1) {
+                                Spacer(modifier = Modifier.weight(1f))
                             }
-                            FilterChip(
-                                selected = sortMode == mode,
-                                onClick = { sortMode = mode },
-                                label = { Text(stringResource(labelRes)) },
-                                modifier = Modifier.testTag("offline_sort_${mode.name.lowercase()}"),
-                            )
                         }
                     }
-                }
-            }
-
-            if (filteredTracks.isEmpty()) {
-                item(key = "no_results") {
-                    Text(
-                        text = stringResource(R.string.offline_no_search_results),
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        textAlign = TextAlign.Center,
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(vertical = 32.dp),
-                    )
-                }
-            } else {
-                itemsIndexed(filteredTracks, key = { _, track -> track.id }) { index, track ->
-                    val isCurrent = track.id == currentPlayingTrackId
-                    val isFav = track.id in favoriteIds
-                    OfflineTrackRow(
-                        track = track,
-                        isCurrent = isCurrent,
-                        isPlaying = isCurrent && isOfflinePlaying,
-                        isFavorite = isFav,
-                        onClick = { onPlayQueue(filteredTracks, index) },
-                        onPlayNext = { onPlayNext(track) },
-                        onAddToQueue = { onAddToQueue(track) },
-                        onEditInfo = { onEditTrack(track) },
-                        onToggleFavorite = { onToggleFavorite(track) },
-                        onAddToPlaylist = { onAddToPlaylist(track) },
-                        onRemove = { onRemoveTrack(track) },
-                    )
+                } else {
+                    itemsIndexed(filteredTracks, key = { _, track -> track.id }) { index, track ->
+                        val isCurrent = track.id == currentPlayingTrackId
+                        val isFav = track.id in favoriteIds
+                        OfflineTrackRow(
+                            track = track,
+                            isCurrent = isCurrent,
+                            isPlaying = isCurrent && isOfflinePlaying,
+                            isFavorite = isFav,
+                            onClick = { onPlayQueue(filteredTracks, index) },
+                            onPlayNext = { onPlayNext(track) },
+                            onAddToQueue = { onAddToQueue(track) },
+                            onEditInfo = { onEditTrack(track) },
+                            onToggleFavorite = { onToggleFavorite(track) },
+                            onAddToPlaylist = { onAddToPlaylist(track) },
+                            onRemove = { onRemoveTrack(track) },
+                        )
+                    }
                 }
             }
         }
@@ -492,13 +624,14 @@ private fun OfflineTrackRow(
 
 @Composable
 private fun OfflineEmptyState(
+    imageSize: Dp,
     onImportAudio: () -> Unit,
     onScanDownloads: () -> Unit,
 ) {
     Box(
         modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 8.dp, vertical = 24.dp),
+            .padding(horizontal = 8.dp, vertical = 20.dp),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -512,10 +645,10 @@ private fun OfflineEmptyState(
                 contentDescription = stringResource(R.string.tab_offline),
                 contentScale = ContentScale.Crop,
                 modifier = Modifier
-                    .size(180.dp)
+                    .size(imageSize)
                     .clip(RoundedCornerShape(28.dp)),
             )
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
             Text(
                 text = stringResource(R.string.offline_library_empty_title),
                 style = MaterialTheme.typography.headlineSmall,
@@ -529,7 +662,7 @@ private fun OfflineEmptyState(
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                 textAlign = TextAlign.Center,
             )
-            Spacer(modifier = Modifier.height(24.dp))
+            Spacer(modifier = Modifier.height(20.dp))
             Button(
                 onClick = onImportAudio,
                 modifier = Modifier
@@ -544,7 +677,11 @@ private fun OfflineEmptyState(
             ) {
                 Icon(Icons.Filled.FileOpen, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.action_import_audio))
+                Text(
+                    text = stringResource(R.string.action_import_audio),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
             Spacer(modifier = Modifier.height(10.dp))
             OutlinedButton(
@@ -557,7 +694,11 @@ private fun OfflineEmptyState(
             ) {
                 Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
                 Spacer(modifier = Modifier.width(8.dp))
-                Text(stringResource(R.string.action_scan_downloads))
+                Text(
+                    text = stringResource(R.string.action_scan_downloads),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                )
             }
         }
     }

@@ -14,19 +14,26 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
+import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBars
+import androidx.compose.foundation.layout.navigationBarsPadding
+import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.layout.windowInsetsPadding
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
@@ -36,6 +43,7 @@ import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileOpen
 import androidx.compose.material.icons.filled.Home
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Movie
 import androidx.compose.material.icons.filled.MusicNote
 import androidx.compose.material.icons.filled.PictureInPictureAlt
@@ -49,6 +57,8 @@ import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -254,6 +264,7 @@ fun StreamHubScreen(
                         StreamHubTopBar(
                             selectedTab = uiState.selectedTab,
                             progress = activeProgress,
+                            hasNavRail = useNavigationRail,
                             isMusicPlaying = uiState.isMusicPlaying,
                             isOfflinePlaying = uiState.offlinePlayer.isPlaying,
                             isMovieVideoPlaying = uiState.isMovieVideoPlaying,
@@ -274,7 +285,18 @@ fun StreamHubScreen(
                         modifier = Modifier
                             .weight(1f)
                             .fillMaxWidth()
-                            .background(MaterialTheme.colorScheme.background),
+                            .background(MaterialTheme.colorScheme.background)
+                            .then(
+                                if (showChrome) {
+                                    Modifier.windowInsetsPadding(
+                                        WindowInsets.displayCutout.only(
+                                            if (useNavigationRail) WindowInsetsSides.End else WindowInsetsSides.Horizontal,
+                                        ),
+                                    )
+                                } else {
+                                    Modifier
+                                },
+                            ),
                     ) {
                         // ALWAYS keep the WebView container attached so Music & Movies never reload
                         AndroidView(
@@ -349,13 +371,21 @@ fun StreamHubScreen(
 
                     // Show Mini-Player at bottom of content pane on tablet NavigationRail layout
                     if (useNavigationRail && showMiniPlayer) {
-                        OfflineMiniPlayer(
-                            playerState = uiState.offlinePlayer,
-                            onOpenSheet = { showNowPlayingSheet = true },
-                            onPrevious = onOfflinePrevious,
-                            onTogglePlayPause = onToggleOfflinePlayPause,
-                            onNext = onOfflineNext,
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                                .navigationBarsPadding()
+                                .windowInsetsPadding(WindowInsets.displayCutout.only(WindowInsetsSides.End)),
+                        ) {
+                            OfflineMiniPlayer(
+                                playerState = uiState.offlinePlayer,
+                                onOpenSheet = { showNowPlayingSheet = true },
+                                onPrevious = onOfflinePrevious,
+                                onTogglePlayPause = onToggleOfflinePlayPause,
+                                onNext = onOfflineNext,
+                            )
+                        }
                     }
                 }
             }
@@ -475,6 +505,7 @@ fun StreamHubScreen(
 private fun StreamHubTopBar(
     selectedTab: AppTab,
     progress: Int,
+    hasNavRail: Boolean,
     isMusicPlaying: Boolean,
     isOfflinePlaying: Boolean,
     isMovieVideoPlaying: Boolean,
@@ -489,6 +520,8 @@ private fun StreamHubTopBar(
     onScanDownloads: () -> Unit,
     onEnterPip: () -> Unit,
 ) {
+    var overflowExpanded by remember(selectedTab) { mutableStateOf(false) }
+
     Surface(
         color = MaterialTheme.colorScheme.surface,
         tonalElevation = 2.dp,
@@ -497,181 +530,261 @@ private fun StreamHubTopBar(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .statusBarsPadding(),
+                .statusBarsPadding()
+                .windowInsetsPadding(
+                    WindowInsets.displayCutout.only(
+                        if (hasNavRail) WindowInsetsSides.End else WindowInsetsSides.Horizontal,
+                    ),
+                ),
         ) {
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(52.dp)
-                    .padding(start = 16.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Box(
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val isVeryCompact = maxWidth < 360.dp
+                val hideSubtitle = maxWidth < 400.dp
+                val collapseMusicSecondary = selectedTab == AppTab.MUSIC && isVeryCompact
+
+                Row(
                     modifier = Modifier
-                        .size(10.dp)
-                        .clip(CircleShape)
-                        .background(
-                            when {
-                                selectedTab == AppTab.MUSIC && isMusicPlaying -> MaterialTheme.colorScheme.secondary
-                                selectedTab == AppTab.OFFLINE && isOfflinePlaying -> MaterialTheme.colorScheme.secondary
-                                selectedTab == AppTab.MOVIES && isMovieVideoPlaying -> MaterialTheme.colorScheme.primary
-                                else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
-                            },
-                        ),
-                )
-                Spacer(modifier = Modifier.width(10.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(selectedTab.titleRes),
-                        style = MaterialTheme.typography.titleMedium,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
+                        .fillMaxWidth()
+                        .height(52.dp)
+                        .padding(start = if (isVeryCompact) 12.dp else 16.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .size(10.dp)
+                            .clip(CircleShape)
+                            .background(
+                                when {
+                                    selectedTab == AppTab.MUSIC && isMusicPlaying -> MaterialTheme.colorScheme.secondary
+                                    selectedTab == AppTab.OFFLINE && isOfflinePlaying -> MaterialTheme.colorScheme.secondary
+                                    selectedTab == AppTab.MOVIES && isMovieVideoPlaying -> MaterialTheme.colorScheme.primary
+                                    else -> MaterialTheme.colorScheme.primary.copy(alpha = 0.65f)
+                                },
+                            ),
                     )
-                    Text(
-                        text = selectedTab.baseHost,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-
-                // Download & Favorite actions for the current web music song
-                if (selectedTab == AppTab.MUSIC) {
-                    IconButton(
-                        onClick = onDownloadCurrentSong,
-                        modifier = Modifier.testTag("music_download_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Download,
-                            contentDescription = stringResource(R.string.action_download_song),
-                            tint = MaterialTheme.colorScheme.secondary,
-                            modifier = Modifier.size(22.dp),
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(selectedTab.titleRes),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
                         )
+                        if (!hideSubtitle) {
+                            Text(
+                                text = selectedTab.baseHost,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
-                    IconButton(
-                        onClick = onToggleFavoriteWebTrack,
-                        modifier = Modifier.testTag("music_favorite_button"),
-                    ) {
-                        Icon(
-                            imageVector = if (isCurrentWebTrackFavorited) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                            contentDescription = stringResource(R.string.action_favorite),
-                            tint = if (isCurrentWebTrackFavorited) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                }
 
-                // Sleep timer badge/icon on Music, Offline, and Playlists tabs
-                if (selectedTab != AppTab.MOVIES) {
-                    if (sleepTimerRemainingSeconds != null) {
-                        Surface(
-                            onClick = onOpenSleepTimer,
-                            shape = RoundedCornerShape(16.dp),
-                            color = MaterialTheme.colorScheme.secondaryContainer,
-                            modifier = Modifier
-                                .padding(end = 2.dp)
-                                .testTag("sleep_timer_badge"),
+                    // Download & Favorite actions for the current web music song
+                    if (selectedTab == AppTab.MUSIC) {
+                        IconButton(
+                            onClick = onDownloadCurrentSong,
+                            modifier = Modifier.testTag("music_download_button"),
                         ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                verticalAlignment = Alignment.CenterVertically,
+                            Icon(
+                                imageVector = Icons.Filled.Download,
+                                contentDescription = stringResource(R.string.action_download_song),
+                                tint = MaterialTheme.colorScheme.secondary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = onToggleFavoriteWebTrack,
+                            modifier = Modifier.testTag("music_favorite_button"),
+                        ) {
+                            Icon(
+                                imageVector = if (isCurrentWebTrackFavorited) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                                contentDescription = stringResource(R.string.action_favorite),
+                                tint = if (isCurrentWebTrackFavorited) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+
+                    // Sleep timer badge/icon on Music, Offline, and Playlists tabs (moved into overflow on very narrow Music bar)
+                    if (selectedTab != AppTab.MOVIES && !collapseMusicSecondary) {
+                        if (sleepTimerRemainingSeconds != null) {
+                            Surface(
+                                onClick = onOpenSleepTimer,
+                                shape = RoundedCornerShape(16.dp),
+                                color = MaterialTheme.colorScheme.secondaryContainer,
+                                modifier = Modifier
+                                    .padding(end = 2.dp)
+                                    .testTag("sleep_timer_badge"),
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Filled.Bedtime,
+                                        contentDescription = stringResource(R.string.action_sleep_timer),
+                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        modifier = Modifier.size(14.dp),
+                                    )
+                                    Spacer(modifier = Modifier.width(4.dp))
+                                    Text(
+                                        text = formatCountdown(sleepTimerRemainingSeconds),
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                        fontWeight = FontWeight.SemiBold,
+                                        maxLines = 1,
+                                    )
+                                }
+                            }
+                        } else {
+                            IconButton(
+                                onClick = onOpenSleepTimer,
+                                modifier = Modifier.testTag("sleep_timer_button"),
                             ) {
                                 Icon(
-                                    imageVector = Icons.Filled.Bedtime,
+                                    imageVector = Icons.Outlined.Bedtime,
                                     contentDescription = stringResource(R.string.action_sleep_timer),
-                                    tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    modifier = Modifier.size(14.dp),
-                                )
-                                Spacer(modifier = Modifier.width(4.dp))
-                                Text(
-                                    text = formatCountdown(sleepTimerRemainingSeconds),
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                    fontWeight = FontWeight.SemiBold,
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp),
                                 )
                             }
                         }
-                    } else {
+                    }
+
+                    // Offline tab quick actions
+                    if (selectedTab == AppTab.OFFLINE) {
                         IconButton(
-                            onClick = onOpenSleepTimer,
-                            modifier = Modifier.testTag("sleep_timer_button"),
+                            onClick = onScanDownloads,
+                            modifier = Modifier.testTag("topbar_scan_button"),
                         ) {
                             Icon(
-                                imageVector = Icons.Outlined.Bedtime,
-                                contentDescription = stringResource(R.string.action_sleep_timer),
+                                imageVector = Icons.Filled.Sync,
+                                contentDescription = stringResource(R.string.action_scan_downloads),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                        IconButton(
+                            onClick = onImportAudio,
+                            modifier = Modifier.testTag("topbar_import_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.FileOpen,
+                                contentDescription = stringResource(R.string.action_import_audio),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+
+                    // Movies PiP action
+                    if (selectedTab == AppTab.MOVIES && isMovieVideoPlaying) {
+                        IconButton(
+                            onClick = onEnterPip,
+                            modifier = Modifier.testTag("pip_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.PictureInPictureAlt,
+                                contentDescription = stringResource(R.string.action_pip),
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+
+                    // WebView Home & Reload controls
+                    if (selectedTab.isWebTab) {
+                        if (!collapseMusicSecondary) {
+                            IconButton(
+                                onClick = onHome,
+                                modifier = Modifier.testTag("home_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Filled.Home,
+                                    contentDescription = stringResource(R.string.action_home),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
+                        }
+                        IconButton(
+                            onClick = onReload,
+                            modifier = Modifier.testTag("reload_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Refresh,
+                                contentDescription = stringResource(R.string.action_reload),
                                 tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(22.dp),
                             )
                         }
                     }
-                }
 
-                // Offline tab quick actions
-                if (selectedTab == AppTab.OFFLINE) {
-                    IconButton(
-                        onClick = onScanDownloads,
-                        modifier = Modifier.testTag("topbar_scan_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Sync,
-                            contentDescription = stringResource(R.string.action_scan_downloads),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = onImportAudio,
-                        modifier = Modifier.testTag("topbar_import_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.FileOpen,
-                            contentDescription = stringResource(R.string.action_import_audio),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                }
-
-                // Movies PiP action
-                if (selectedTab == AppTab.MOVIES && isMovieVideoPlaying) {
-                    IconButton(
-                        onClick = onEnterPip,
-                        modifier = Modifier.testTag("pip_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.PictureInPictureAlt,
-                            contentDescription = stringResource(R.string.action_pip),
-                            tint = MaterialTheme.colorScheme.primary,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                }
-
-                // WebView Home & Reload controls
-                if (selectedTab.isWebTab) {
-                    IconButton(
-                        onClick = onHome,
-                        modifier = Modifier.testTag("home_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Home,
-                            contentDescription = stringResource(R.string.action_home),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp),
-                        )
-                    }
-                    IconButton(
-                        onClick = onReload,
-                        modifier = Modifier.testTag("reload_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Refresh,
-                            contentDescription = stringResource(R.string.action_reload),
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(22.dp),
-                        )
+                    // Overflow menu for secondary Music actions on very narrow phones (< 360dp)
+                    if (collapseMusicSecondary) {
+                        Box {
+                            IconButton(
+                                onClick = { overflowExpanded = true },
+                                modifier = Modifier.testTag("topbar_more_button"),
+                            ) {
+                                Box {
+                                    Icon(
+                                        imageVector = Icons.Filled.MoreVert,
+                                        contentDescription = stringResource(R.string.action_more_options),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp),
+                                    )
+                                    if (sleepTimerRemainingSeconds != null) {
+                                        Box(
+                                            modifier = Modifier
+                                                .size(7.dp)
+                                                .clip(CircleShape)
+                                                .background(MaterialTheme.colorScheme.secondary)
+                                                .align(Alignment.TopEnd),
+                                        )
+                                    }
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = overflowExpanded,
+                                onDismissRequest = { overflowExpanded = false },
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = if (sleepTimerRemainingSeconds != null) {
+                                                "${stringResource(R.string.action_sleep_timer)} (${formatCountdown(sleepTimerRemainingSeconds)})"
+                                            } else {
+                                                stringResource(R.string.action_sleep_timer)
+                                            },
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (sleepTimerRemainingSeconds != null) Icons.Filled.Bedtime else Icons.Outlined.Bedtime,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onOpenSleepTimer()
+                                    },
+                                )
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.action_home)) },
+                                    leadingIcon = {
+                                        Icon(imageVector = Icons.Filled.Home, contentDescription = null)
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onHome()
+                                    },
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -782,7 +895,7 @@ private fun StreamHubNavRail(
 ) {
     NavigationRail(
         containerColor = MaterialTheme.colorScheme.surface,
-        windowInsets = WindowInsets.safeDrawing,
+        windowInsets = WindowInsets.safeDrawing.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
     ) {
         Spacer(modifier = Modifier.height(16.dp))
         AppTab.entries.forEach { tab ->
@@ -852,79 +965,92 @@ private fun OfflineErrorOverlay(
     failedUrl: String,
     onRetry: () -> Unit,
 ) {
-    Box(
+    BoxWithConstraints(
         modifier = Modifier
             .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .padding(24.dp),
+            .background(MaterialTheme.colorScheme.background),
         contentAlignment = Alignment.Center,
     ) {
+        val isShortScreen = maxHeight < 520.dp
+        val imageHeight = if (isShortScreen) 136.dp else 210.dp
+        val sectionGap = if (isShortScreen) 16.dp else 24.dp
+
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .widthIn(max = 400.dp),
+                .verticalScroll(rememberScrollState())
+                .padding(horizontal = 24.dp, vertical = if (isShortScreen) 16.dp else 24.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Image(
-                painter = painterResource(id = R.drawable.img_offline_state_1797666716584),
-                contentDescription = stringResource(R.string.offline_illustration_desc),
-                contentScale = ContentScale.Crop,
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(210.dp)
-                    .clip(RoundedCornerShape(24.dp)),
-            )
-            Spacer(modifier = Modifier.height(24.dp))
-            Text(
-                text = stringResource(R.string.offline_title),
-                style = MaterialTheme.typography.headlineSmall,
-                color = MaterialTheme.colorScheme.onBackground,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(modifier = Modifier.height(8.dp))
-            Text(
-                text = stringResource(R.string.offline_subtitle),
-                style = MaterialTheme.typography.bodyMedium,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(modifier = Modifier.height(12.dp))
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = MaterialTheme.colorScheme.surfaceContainer,
+                    .widthIn(max = 400.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                Image(
+                    painter = painterResource(id = R.drawable.img_offline_state_1797666716584),
+                    contentDescription = stringResource(R.string.offline_illustration_desc),
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(imageHeight)
+                        .clip(RoundedCornerShape(24.dp)),
+                )
+                Spacer(modifier = Modifier.height(sectionGap))
                 Text(
-                    text = failedUrl,
-                    style = MaterialTheme.typography.labelSmall,
+                    text = stringResource(R.string.offline_title),
+                    style = MaterialTheme.typography.headlineSmall,
+                    color = MaterialTheme.colorScheme.onBackground,
+                    textAlign = TextAlign.Center,
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                Text(
+                    text = stringResource(R.string.offline_subtitle),
+                    style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis,
-                    modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    textAlign = TextAlign.Center,
                 )
-            }
-            Spacer(modifier = Modifier.height(24.dp))
-            Button(
-                onClick = onRetry,
-                modifier = Modifier
-                    .height(50.dp)
-                    .testTag("retry_button"),
-                shape = RoundedCornerShape(14.dp),
-                colors = ButtonDefaults.buttonColors(
-                    containerColor = MaterialTheme.colorScheme.primary,
-                    contentColor = Color.White,
-                ),
-            ) {
-                Icon(
-                    imageVector = Icons.Filled.Refresh,
-                    contentDescription = null,
-                    modifier = Modifier.size(18.dp),
-                )
-                Spacer(modifier = Modifier.width(8.dp))
-                Text(
-                    text = stringResource(R.string.action_retry),
-                    style = MaterialTheme.typography.labelLarge,
-                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceContainer,
+                ) {
+                    Text(
+                        text = failedUrl,
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
+                    )
+                }
+                Spacer(modifier = Modifier.height(sectionGap))
+                Button(
+                    onClick = onRetry,
+                    modifier = Modifier
+                        .height(50.dp)
+                        .testTag("retry_button"),
+                    shape = RoundedCornerShape(14.dp),
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = MaterialTheme.colorScheme.primary,
+                        contentColor = Color.White,
+                    ),
+                ) {
+                    Icon(
+                        imageVector = Icons.Filled.Refresh,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp),
+                    )
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = stringResource(R.string.action_retry),
+                        style = MaterialTheme.typography.labelLarge,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                    )
+                }
             }
         }
     }

@@ -7,12 +7,15 @@ import android.content.Context
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.net.http.SslError
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.util.Log
 import android.view.View
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
+import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
@@ -263,6 +266,34 @@ object WebViewConfigurator {
                         tab = tab,
                         isError = true,
                         failedUrl = request.url?.toString(),
+                    )
+                }
+            }
+
+            override fun onReceivedSslError(
+                view: WebView,
+                handler: SslErrorHandler,
+                error: SslError,
+            ) {
+                // Fail closed: never bypass TLS certificate verification
+                handler.cancel()
+                val errorUrl = error.url.orEmpty()
+                val errorHost = try {
+                    Uri.parse(errorUrl).host
+                } catch (_: Exception) {
+                    null
+                }
+                Log.w(
+                    "StreamHubWeb",
+                    "Blocked untrusted SSL cert on ${tab.id}: code=${error.primaryError} host=${errorHost ?: "unknown"}",
+                )
+                val isMainFrameHost = errorHost != null && isAllowedHost(errorHost, tab) &&
+                    (view.url.isNullOrBlank() || errorUrl == view.url || errorUrl.trimEnd('/') == tab.url.trimEnd('/'))
+                if (isMainFrameHost) {
+                    callbacks.onPageError(
+                        tab = tab,
+                        isError = true,
+                        failedUrl = errorUrl.ifBlank { tab.url },
                     )
                 }
             }

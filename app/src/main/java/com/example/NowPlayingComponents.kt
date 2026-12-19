@@ -6,6 +6,7 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
@@ -13,14 +14,18 @@ import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Add
@@ -155,74 +160,79 @@ fun OfflineMiniPlayer(
                 color = MaterialTheme.colorScheme.primary,
                 trackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
             )
-            Row(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .height(64.dp)
-                    .padding(start = 12.dp, end = 4.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                TrackArtwork(
-                    artworkPath = track.artworkPath,
-                    contentDescription = track.title,
-                    cornerRadius = 10.dp,
-                    modifier = Modifier.size(44.dp),
-                )
-                Spacer(modifier = Modifier.width(12.dp))
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track.title,
-                        style = MaterialTheme.typography.titleSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Text(
-                        text = track.artist,
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                IconButton(
-                    onClick = onPrevious,
-                    modifier = Modifier.testTag("mini_prev_button"),
+            BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
+                val showPrevious = maxWidth >= 360.dp
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(64.dp)
+                        .padding(start = 12.dp, end = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.SkipPrevious,
-                        contentDescription = stringResource(R.string.action_previous),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp),
+                    TrackArtwork(
+                        artworkPath = track.artworkPath,
+                        contentDescription = track.title,
+                        cornerRadius = 10.dp,
+                        modifier = Modifier.size(44.dp),
                     )
-                }
-                FilledIconButton(
-                    onClick = onTogglePlayPause,
-                    shape = CircleShape,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = Color.White,
-                    ),
-                    modifier = Modifier.testTag("mini_play_pause_button"),
-                ) {
-                    Icon(
-                        imageVector = if (playerState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = stringResource(
-                            if (playerState.isPlaying) R.string.action_pause else R.string.action_play,
+                    Spacer(modifier = Modifier.width(12.dp))
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title,
+                            style = MaterialTheme.typography.titleSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Text(
+                            text = track.artist,
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    if (showPrevious) {
+                        IconButton(
+                            onClick = onPrevious,
+                            modifier = Modifier.testTag("mini_prev_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.SkipPrevious,
+                                contentDescription = stringResource(R.string.action_previous),
+                                tint = MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = Color.White,
                         ),
-                        modifier = Modifier.size(24.dp),
-                    )
-                }
-                IconButton(
-                    onClick = onNext,
-                    modifier = Modifier.testTag("mini_next_button"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.SkipNext,
-                        contentDescription = stringResource(R.string.action_next),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(22.dp),
-                    )
+                        modifier = Modifier.testTag("mini_play_pause_button"),
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(
+                                if (playerState.isPlaying) R.string.action_pause else R.string.action_play,
+                            ),
+                            modifier = Modifier.size(24.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onNext,
+                        modifier = Modifier.testTag("mini_next_button"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipNext,
+                            contentDescription = stringResource(R.string.action_next),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(22.dp),
+                        )
+                    }
                 }
             }
         }
@@ -261,297 +271,338 @@ fun NowPlayingSheet(
         sheetState = sheetState,
         containerColor = MaterialTheme.colorScheme.surfaceContainerLow,
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 24.dp)
-                .padding(bottom = 28.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-        ) {
-            TrackArtwork(
-                artworkPath = track.artworkPath,
-                contentDescription = track.title,
-                cornerRadius = 24.dp,
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .widthIn(max = 300.dp)
-                    .aspectRatio(1f),
-            )
-            Spacer(modifier = Modifier.height(24.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
+        val controlsContent: @Composable (Modifier) -> Unit = { controlsModifier ->
+            Column(
+                modifier = controlsModifier,
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = track.title,
-                        style = MaterialTheme.typography.headlineSmall,
-                        color = MaterialTheme.colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                    Spacer(modifier = Modifier.height(2.dp))
-                    Text(
-                        text = buildString {
-                            append(track.artist)
-                            if (track.album.isNotBlank()) {
-                                append(" • ")
-                                append(track.album)
-                            }
-                        },
-                        style = MaterialTheme.typography.bodyMedium,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
-                }
-                IconButton(
-                    onClick = onToggleFavorite,
-                    modifier = Modifier.testTag("now_playing_favorite"),
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
-                        contentDescription = stringResource(R.string.action_favorite),
-                        tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                    )
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = track.title,
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = MaterialTheme.colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                        Spacer(modifier = Modifier.height(2.dp))
+                        Text(
+                            text = buildString {
+                                append(track.artist)
+                                if (track.album.isNotBlank()) {
+                                    append(" • ")
+                                    append(track.album)
+                                }
+                            },
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    IconButton(
+                        onClick = onToggleFavorite,
+                        modifier = Modifier.testTag("now_playing_favorite"),
+                    ) {
+                        Icon(
+                            imageVector = if (isFavorite) Icons.Filled.Favorite else Icons.Outlined.FavoriteBorder,
+                            contentDescription = stringResource(R.string.action_favorite),
+                            tint = if (isFavorite) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
-            }
 
-            Spacer(modifier = Modifier.height(16.dp))
+                Spacer(modifier = Modifier.height(14.dp))
 
-            Slider(
-                value = sliderValue,
-                onValueChange = {
-                    isDragging = true
-                    dragPosition = it
-                },
-                onValueChangeFinished = {
-                    isDragging = false
-                    onSeekTo(dragPosition.toLong())
-                },
-                valueRange = 0f..durationFloat,
-                colors = SliderDefaults.colors(
-                    thumbColor = MaterialTheme.colorScheme.primary,
-                    activeTrackColor = MaterialTheme.colorScheme.primary,
-                    inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
-                ),
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .testTag("now_playing_slider"),
-            )
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Text(
-                    text = formatDuration(sliderValue.toLong()),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-                Text(
-                    text = formatDuration(playerState.durationMs),
-                    style = MaterialTheme.typography.labelSmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-
-            Spacer(modifier = Modifier.height(12.dp))
-
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceEvenly,
-            ) {
-                IconButton(
-                    onClick = onToggleShuffle,
-                    modifier = Modifier.testTag("now_playing_shuffle"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.Shuffle,
-                        contentDescription = stringResource(R.string.action_shuffle),
-                        tint = if (playerState.shuffleEnabled) {
-                            MaterialTheme.colorScheme.secondary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
-                }
-                IconButton(
-                    onClick = onPrevious,
-                    modifier = Modifier.testTag("now_playing_prev"),
-                ) {
-                    Icon(
-                        imageVector = Icons.Filled.SkipPrevious,
-                        contentDescription = stringResource(R.string.action_previous),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(34.dp),
-                    )
-                }
-                FilledIconButton(
-                    onClick = onTogglePlayPause,
-                    shape = CircleShape,
-                    colors = IconButtonDefaults.filledIconButtonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = Color.White,
+                Slider(
+                    value = sliderValue,
+                    onValueChange = {
+                        isDragging = true
+                        dragPosition = it
+                    },
+                    onValueChangeFinished = {
+                        isDragging = false
+                        onSeekTo(dragPosition.toLong())
+                    },
+                    valueRange = 0f..durationFloat,
+                    colors = SliderDefaults.colors(
+                        thumbColor = MaterialTheme.colorScheme.primary,
+                        activeTrackColor = MaterialTheme.colorScheme.primary,
+                        inactiveTrackColor = MaterialTheme.colorScheme.surfaceContainerHighest,
                     ),
                     modifier = Modifier
-                        .size(68.dp)
-                        .testTag("now_playing_play_pause"),
+                        .fillMaxWidth()
+                        .testTag("now_playing_slider"),
+                )
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
                 ) {
-                    Icon(
-                        imageVector = if (playerState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
-                        contentDescription = stringResource(
-                            if (playerState.isPlaying) R.string.action_pause else R.string.action_play,
+                    Text(
+                        text = formatDuration(sliderValue.toLong()),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = formatDuration(playerState.durationMs),
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceEvenly,
+                ) {
+                    IconButton(
+                        onClick = onToggleShuffle,
+                        modifier = Modifier.testTag("now_playing_shuffle"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Shuffle,
+                            contentDescription = stringResource(R.string.action_shuffle),
+                            tint = if (playerState.shuffleEnabled) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
+                    IconButton(
+                        onClick = onPrevious,
+                        modifier = Modifier.testTag("now_playing_prev"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipPrevious,
+                            contentDescription = stringResource(R.string.action_previous),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                    FilledIconButton(
+                        onClick = onTogglePlayPause,
+                        shape = CircleShape,
+                        colors = IconButtonDefaults.filledIconButtonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = Color.White,
                         ),
-                        modifier = Modifier.size(36.dp),
-                    )
+                        modifier = Modifier
+                            .size(64.dp)
+                            .testTag("now_playing_play_pause"),
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.isPlaying) Icons.Filled.Pause else Icons.Filled.PlayArrow,
+                            contentDescription = stringResource(
+                                if (playerState.isPlaying) R.string.action_pause else R.string.action_play,
+                            ),
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onNext,
+                        modifier = Modifier.testTag("now_playing_next"),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.SkipNext,
+                            contentDescription = stringResource(R.string.action_next),
+                            tint = MaterialTheme.colorScheme.onSurface,
+                            modifier = Modifier.size(34.dp),
+                        )
+                    }
+                    IconButton(
+                        onClick = onCycleRepeat,
+                        modifier = Modifier.testTag("now_playing_repeat"),
+                    ) {
+                        Icon(
+                            imageVector = if (playerState.repeatMode == RepeatMode.ONE) {
+                                Icons.Filled.RepeatOne
+                            } else {
+                                Icons.Filled.Repeat
+                            },
+                            contentDescription = stringResource(R.string.action_repeat),
+                            tint = if (playerState.repeatMode != RepeatMode.OFF) {
+                                MaterialTheme.colorScheme.secondary
+                            } else {
+                                MaterialTheme.colorScheme.onSurfaceVariant
+                            },
+                        )
+                    }
                 }
-                IconButton(
-                    onClick = onNext,
-                    modifier = Modifier.testTag("now_playing_next"),
+
+                Spacer(modifier = Modifier.height(14.dp))
+                HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
+                Spacer(modifier = Modifier.height(8.dp))
+
+                val hasCustomSpeed = kotlin.math.abs(playerState.playbackSpeed - 1.0f) >= 0.01f
+                val effectsActive = playerState.equalizer.isEnabled || hasCustomSpeed
+                Column(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalArrangement = Arrangement.spacedBy(2.dp),
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.SkipNext,
-                        contentDescription = stringResource(R.string.action_next),
-                        tint = MaterialTheme.colorScheme.onSurface,
-                        modifier = Modifier.size(34.dp),
-                    )
-                }
-                IconButton(
-                    onClick = onCycleRepeat,
-                    modifier = Modifier.testTag("now_playing_repeat"),
-                ) {
-                    Icon(
-                        imageVector = if (playerState.repeatMode == RepeatMode.ONE) {
-                            Icons.Filled.RepeatOne
-                        } else {
-                            Icons.Filled.Repeat
-                        },
-                        contentDescription = stringResource(R.string.action_repeat),
-                        tint = if (playerState.repeatMode != RepeatMode.OFF) {
-                            MaterialTheme.colorScheme.secondary
-                        } else {
-                            MaterialTheme.colorScheme.onSurfaceVariant
-                        },
-                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        TextButton(
+                            onClick = onOpenQueue,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("now_playing_queue_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.QueueMusic,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (playerState.queue.isNotEmpty()) {
+                                    "${stringResource(R.string.action_up_next)} (${playerState.queue.size})"
+                                } else {
+                                    stringResource(R.string.action_up_next)
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            onClick = onOpenEffects,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("now_playing_effects_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.GraphicEq,
+                                contentDescription = null,
+                                tint = if (effectsActive) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (hasCustomSpeed) {
+                                    "${playerState.playbackSpeed}x • EQ"
+                                } else {
+                                    stringResource(R.string.action_equalizer)
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceEvenly,
+                    ) {
+                        TextButton(
+                            onClick = onAddToPlaylist,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("now_playing_add_to_playlist"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                contentDescription = null,
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.action_add_to_playlist),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                        TextButton(
+                            onClick = onOpenSleepTimer,
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("now_playing_sleep_timer"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.Bedtime,
+                                contentDescription = null,
+                                tint = if (sleepTimerRemainingSeconds != null) {
+                                    MaterialTheme.colorScheme.secondary
+                                } else {
+                                    MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(20.dp),
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = if (sleepTimerRemainingSeconds != null) {
+                                    formatDuration(sleepTimerRemainingSeconds * 1000L)
+                                } else {
+                                    stringResource(R.string.action_sleep_timer)
+                                },
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
+                    }
                 }
             }
+        }
 
-            Spacer(modifier = Modifier.height(16.dp))
-            HorizontalDivider(color = MaterialTheme.colorScheme.outline.copy(alpha = 0.4f))
-            Spacer(modifier = Modifier.height(8.dp))
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxWidth()
+                .navigationBarsPadding(),
+        ) {
+            val useSideBySide = maxWidth >= 560.dp || (maxWidth >= 480.dp && maxHeight < 580.dp)
+            val sideArtworkSize = minOf(maxWidth * 0.34f, 220.dp)
+            val portraitArtworkSize = minOf(maxWidth - 48.dp, 280.dp)
 
-            val hasCustomSpeed = kotlin.math.abs(playerState.playbackSpeed - 1.0f) >= 0.01f
-            val effectsActive = playerState.equalizer.isEnabled || hasCustomSpeed
-            Column(
-                modifier = Modifier.fillMaxWidth(),
-                verticalArrangement = Arrangement.spacedBy(2.dp),
-            ) {
+            if (useSideBySide) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp)
+                        .padding(bottom = 24.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(24.dp),
                 ) {
-                    TextButton(
-                        onClick = onOpenQueue,
+                    TrackArtwork(
+                        artworkPath = track.artworkPath,
+                        contentDescription = track.title,
+                        cornerRadius = 20.dp,
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("now_playing_queue_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Outlined.QueueMusic,
-                            contentDescription = null,
-                            tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (playerState.queue.isNotEmpty()) {
-                                "${stringResource(R.string.action_up_next)} (${playerState.queue.size})"
-                            } else {
-                                stringResource(R.string.action_up_next)
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    TextButton(
-                        onClick = onOpenEffects,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("now_playing_effects_button"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.GraphicEq,
-                            contentDescription = null,
-                            tint = if (effectsActive) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (hasCustomSpeed) {
-                                "${playerState.playbackSpeed}x • EQ"
-                            } else {
-                                stringResource(R.string.action_equalizer)
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                            .size(sideArtworkSize)
+                            .aspectRatio(1f),
+                    )
+                    controlsContent(Modifier.weight(1f))
                 }
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceEvenly,
+            } else {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 24.dp)
+                        .padding(bottom = 24.dp),
+                    horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    TextButton(
-                        onClick = onAddToPlaylist,
+                    TrackArtwork(
+                        artworkPath = track.artworkPath,
+                        contentDescription = track.title,
+                        cornerRadius = 24.dp,
                         modifier = Modifier
-                            .weight(1f)
-                            .testTag("now_playing_add_to_playlist"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
-                            contentDescription = null,
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = stringResource(R.string.action_add_to_playlist),
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
-                    TextButton(
-                        onClick = onOpenSleepTimer,
-                        modifier = Modifier
-                            .weight(1f)
-                            .testTag("now_playing_sleep_timer"),
-                    ) {
-                        Icon(
-                            imageVector = Icons.Filled.Bedtime,
-                            contentDescription = null,
-                            tint = if (sleepTimerRemainingSeconds != null) {
-                                MaterialTheme.colorScheme.secondary
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            modifier = Modifier.size(20.dp),
-                        )
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(
-                            text = if (sleepTimerRemainingSeconds != null) {
-                                formatDuration(sleepTimerRemainingSeconds * 1000L)
-                            } else {
-                                stringResource(R.string.action_sleep_timer)
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                    }
+                            .size(portraitArtworkSize)
+                            .widthIn(max = 280.dp)
+                            .aspectRatio(1f),
+                    )
+                    Spacer(modifier = Modifier.height(20.dp))
+                    controlsContent(Modifier.fillMaxWidth())
                 }
             }
         }
@@ -589,7 +640,7 @@ fun AddToPlaylistDialog(
                 LazyColumn(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(220.dp),
+                        .heightIn(max = 240.dp),
                     verticalArrangement = Arrangement.spacedBy(4.dp),
                 ) {
                     items(playlists, key = { it.id }) { playlist ->
