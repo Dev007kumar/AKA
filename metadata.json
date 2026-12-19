@@ -1,0 +1,6 @@
+{
+  "name": "StreamHub",
+  "description": "Dual-tab media app for music and movies with background audio playback, media controls, fullscreen video, Picture-in-Picture, and sleep timer.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

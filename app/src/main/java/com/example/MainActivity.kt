@@ -1,0 +1,886 @@
+package com.example
+
+import android.Manifest
+import android.app.DownloadManager
+import android.app.PictureInPictureParams
+import android.content.BroadcastReceiver
+import android.content.ComponentName
+import android.content.Context
+import android.content.Intent
+import android.content.IntentFilter
+import android.content.ServiceConnection
+import android.content.pm.ActivityInfo
+import android.content.pm.PackageManager
+import android.content.res.Configuration
+import android.graphics.Color
+import android.os.Build
+import android.os.Bundle
+import android.os.IBinder
+import android.util.Rational
+import android.view.Gravity
+import android.view.View
+import android.view.ViewGroup
+import android.view.WindowManager
+import android.webkit.CookieManager
+import android.webkit.WebChromeClient
+import android.webkit.WebView
+import android.widget.FrameLayout
+import androidx.activity.ComponentActivity
+import androidx.activity.OnBackPressedCallback
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.core.content.ContextCompat
+import androidx.core.splashscreen.SplashScreen.Companion.installSplashScreen
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
+import androidx.core.view.WindowInsetsControllerCompat
+import androidx.lifecycle.lifecycleScope
+import androidx.swiperefreshlayout.widget.SwipeRefreshLayout
+import com.example.ui.theme.StreamHubTheme
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+
+/**
+ * Single-activity host managing:
+ * - Two persistent WebViews (Music & Movies) that stay alive across all 4 tabs
+ * - Offline / Downloaded Music Library (zero-permission SAF + automatic DownloadManager sync)
+ * - Favorites & Custom Playlists
+ * - Fullscreen landscape video, Picture-in-Picture, back stack, and MediaPlaybackService binding
+ */
+class MainActivity : ComponentActivity(),
+    WebViewConfigurator.TabWebCallbacks,
+    MediaPlaybackService.PlaybackCommandListener {
+
+    private lateinit var prefs: android.content.SharedPreferences
+    private lateinit var repository: LocalMusicRepository
+    private lateinit var webViewContainer: FrameLayout
+    private lateinit var musicSwipeLayout: SwipeRefreshLayout
+    private lateinit var moviesSwipeLayout: SwipeRefreshLayout
+    private lateinit var musicWebView: BackgroundFriendlyWebView
+    private lateinit var moviesWebView: BackgroundFriendlyWebView
+    private lateinit var fullscreenContainer: FrameLayout
+
+    private var customView: View? = null
+    private var customViewCallback: WebChromeClient.CustomViewCallback? = null
+    private var savedOrientation: Int = ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED
+
+    private val uiState = MutableStateFlow(MainUiState())
+    private val snackbarHostState = SnackbarHostState()
+
+    private var mediaService: MediaPlaybackService? = null
+    private var isServiceBound = false
+    private var serviceStateJob: Job? = null
+    private var notificationPermissionRequested = false
+
+    private val notificationPermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                showMessage(getString(R.string.notification_permission_denied))
+            }
+        }
+
+    // Zero-permission Storage Access Framework picker for local offline audio files
+    private val audioPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { uris ->
+            if (uris.isNotEmpty()) {
+                lifecycleScope.launch {
+                    val count = repository.importAudioUris(uris)
+                    if (count > 0) {
+                        showMessage(getString(R.string.offline_imported_count, count))
+                    }
+                }
+            }
+        }
+
+    // Automatically detects completed in-app audio downloads and refreshes Offline tab
+    private val downloadCompleteReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (intent?.action == DownloadManager.ACTION_DOWNLOAD_COMPLETE) {
+                lifecycleScope.launch {
+                    val added = repository.scanDownloadedMusic()
+                    if (added > 0) {
+                        showMessage(getString(R.string.offline_downloads_synced, added))
+                    }
+                }
+            }
+        }
+    }
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName?, service: IBinder?) {
+            val localBinder = service as? MediaPlaybackService.LocalBinder ?: return
+            mediaService = localBinder.getService().also { svc ->
+                svc.setCommandListener(this@MainActivity)
+                observeMediaService(svc)
+            }
+            isServiceBound = true
+        }
+
+        override fun onServiceDisconnected(name: ComponentName?) {
+            serviceStateJob?.cancel()
+            mediaService?.setCommandListener(null)
+            mediaService = null
+            isServiceBound = false
+        }
+    }
+
+    private val musicBridgeListener = object : WebBridge.BridgeListener {
+        override fun onMetadataChanged(title: String, artist: String, album: String, artworkUrl: String) {
+            mediaService?.updateMetadata(title, artist, album, artworkUrl)
+            uiState.update {
+                it.copy(
+                    currentTrackTitle = title,
+                    currentTrackArtist = artist,
+                    currentTrackAlbum = album,
+                    isCurrentWebTrackFavorited = repository.isWebTrackFavorited(title, artist),
+                )
+            }
+        }
+
+        override fun onPlaybackStateChanged(isPlaying: Boolean) {
+            uiState.update { it.copy(isMusicPlaying = isPlaying) }
+            if (isPlaying) {
+                ensureNotificationPermission()
+                ensureServiceStarted()
+            }
+            mediaService?.updatePlaybackState(isPlaying)
+        }
+
+        override fun onPositionChanged(positionMs: Long, durationMs: Long) {
+            mediaService?.updatePosition(positionMs, durationMs)
+        }
+    }
+
+    private val moviesBridgeListener = object : WebBridge.BridgeListener {
+        override fun onMovieVideoStarted() {
+            uiState.update { it.copy(isMovieVideoPlaying = true) }
+            pauseAllMusicForVideo()
+        }
+
+        override fun onMovieVideoPaused() {
+            uiState.update { it.copy(isMovieVideoPlaying = false) }
+        }
+    }
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        installSplashScreen()
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        repository = LocalMusicRepository(this)
+        observeRepository()
+
+        val initialTab = resolveInitialTab(intent, savedInstanceState)
+
+        buildWebViews(savedInstanceState)
+        uiState.update { it.copy(selectedTab = initialTab) }
+        applyTabVisibility(initialTab)
+
+        ContextCompat.registerReceiver(
+            this,
+            downloadCompleteReceiver,
+            IntentFilter(DownloadManager.ACTION_DOWNLOAD_COMPLETE),
+            ContextCompat.RECEIVER_EXPORTED,
+        )
+
+        bindMediaService()
+        setupBackNavigation()
+
+        lifecycleScope.launch {
+            repository.scanDownloadedMusic()
+        }
+
+        setContent {
+            val state by uiState.collectAsState()
+            StreamHubTheme {
+                StreamHubScreen(
+                    uiState = state,
+                    webViewContainer = webViewContainer,
+                    snackbarHostState = snackbarHostState,
+                    onSelectTab = ::selectTab,
+                    onReloadActive = ::reloadActiveTab,
+                    onHomeActive = ::goHomeActiveTab,
+                    onRetryActive = ::retryActiveTab,
+                    onEnterPip = ::enterVideoPipIfPossible,
+                    onSetSleepTimer = ::startSleepTimer,
+                    onCancelSleepTimer = ::cancelSleepTimer,
+                    onToggleFavoriteWebTrack = ::toggleFavoriteWebTrack,
+                    onImportAudio = ::launchAudioImporter,
+                    onScanDownloads = ::scanDownloadsManually,
+                    onPlayOfflineQueue = ::playOfflineQueue,
+                    onShufflePlayOffline = ::shufflePlayOffline,
+                    onToggleOfflinePlayPause = ::toggleOfflinePlayPause,
+                    onOfflineNext = { mediaService?.skipOfflineNext() },
+                    onOfflinePrevious = { mediaService?.skipOfflinePrevious() },
+                    onOfflineSeekTo = { pos -> mediaService?.seekOfflineTo(pos) },
+                    onToggleShuffle = { mediaService?.toggleShuffle() },
+                    onCycleRepeat = { mediaService?.cycleRepeatMode() },
+                    onToggleFavoriteTrack = ::toggleFavoriteTrack,
+                    onRemoveOfflineTrack = ::removeOfflineTrack,
+                    onCreatePlaylist = ::createPlaylist,
+                    onRenamePlaylist = ::renamePlaylist,
+                    onDeletePlaylist = ::deletePlaylist,
+                    onAddTrackToPlaylist = ::addTrackToPlaylist,
+                    onAddTracksToPlaylist = ::addTracksToPlaylist,
+                    onRemoveTrackFromPlaylist = ::removeTrackFromPlaylist,
+                    onOpenWebTrackInMusic = ::openWebTrackInMusic,
+                )
+            }
+        }
+
+        // Attach fullscreen video overlay AFTER setContent so it renders above the Compose UI
+        fullscreenContainer = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(Color.BLACK)
+            visibility = View.GONE
+        }
+        addContentView(
+            fullscreenContainer,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                Gravity.CENTER,
+            ),
+        )
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        val requestedTab = intent.getStringExtra(MediaPlaybackService.EXTRA_OPEN_TAB)
+        if (!requestedTab.isNullOrBlank()) {
+            selectTab(AppTab.fromId(requestedTab))
+        }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putString(KEY_SELECTED_TAB, uiState.value.selectedTab.id)
+        WebViewConfigurator.saveState(musicWebView, outState, KEY_MUSIC_WEBVIEW_STATE)
+        WebViewConfigurator.saveState(moviesWebView, outState, KEY_MOVIES_WEBVIEW_STATE)
+    }
+
+    override fun onPause() {
+        super.onPause()
+        CookieManager.getInstance().flush()
+        // Intentionally do NOT pause musicWebView so background playback continues seamlessly
+        if (!isInPictureInPictureMode && !uiState.value.isFullscreen) {
+            moviesWebView.onPause()
+        }
+    }
+
+    override fun onResume() {
+        super.onResume()
+        musicWebView.onResume()
+        moviesWebView.onResume()
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (uiState.value.isFullscreen || (uiState.value.selectedTab == AppTab.MOVIES && uiState.value.isMovieVideoPlaying)) {
+            enterVideoPipIfPossible()
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration,
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        uiState.update { it.copy(isInPipMode = isInPictureInPictureMode) }
+    }
+
+    override fun onDestroy() {
+        try {
+            unregisterReceiver(downloadCompleteReceiver)
+        } catch (_: IllegalArgumentException) {
+            // Already unregistered
+        }
+        if (isServiceBound) {
+            serviceStateJob?.cancel()
+            mediaService?.setCommandListener(null)
+            unbindService(serviceConnection)
+            isServiceBound = false
+        }
+        exitFullscreen()
+        (musicWebView.parent as? ViewGroup)?.removeView(musicWebView)
+        (moviesWebView.parent as? ViewGroup)?.removeView(moviesWebView)
+        musicWebView.destroy()
+        moviesWebView.destroy()
+        super.onDestroy()
+    }
+
+    // ---- WebView setup & tab management ----
+
+    private fun buildWebViews(savedInstanceState: Bundle?) {
+        webViewContainer = FrameLayout(this).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setBackgroundColor(Color.TRANSPARENT)
+        }
+
+        musicWebView = BackgroundFriendlyWebView(this, keepAliveInBackground = true).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        musicSwipeLayout = createSwipeWrapper(musicWebView)
+
+        moviesWebView = BackgroundFriendlyWebView(this, keepAliveInBackground = false).apply {
+            layoutParams = ViewGroup.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+        }
+        moviesSwipeLayout = createSwipeWrapper(moviesWebView)
+
+        WebViewConfigurator.configure(
+            context = this,
+            webView = musicWebView,
+            tab = AppTab.MUSIC,
+            swipeRefreshLayout = musicSwipeLayout,
+            bridge = WebBridge(musicBridgeListener),
+            callbacks = this,
+        )
+        WebViewConfigurator.configure(
+            context = this,
+            webView = moviesWebView,
+            tab = AppTab.MOVIES,
+            swipeRefreshLayout = moviesSwipeLayout,
+            bridge = WebBridge(moviesBridgeListener),
+            callbacks = this,
+        )
+
+        webViewContainer.addView(musicSwipeLayout)
+        webViewContainer.addView(moviesSwipeLayout)
+
+        val musicRestored = WebViewConfigurator.restoreState(
+            musicWebView,
+            savedInstanceState,
+            KEY_MUSIC_WEBVIEW_STATE,
+        )
+        if (!musicRestored) {
+            musicWebView.loadUrl(AppTab.MUSIC.url)
+        }
+
+        val moviesRestored = WebViewConfigurator.restoreState(
+            moviesWebView,
+            savedInstanceState,
+            KEY_MOVIES_WEBVIEW_STATE,
+        )
+        if (!moviesRestored) {
+            moviesWebView.loadUrl(AppTab.MOVIES.url)
+        }
+    }
+
+    private fun createSwipeWrapper(webView: WebView): SwipeRefreshLayout {
+        return SwipeRefreshLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setColorSchemeColors(
+                ContextCompat.getColor(context, R.color.brand_primary),
+                ContextCompat.getColor(context, R.color.brand_secondary),
+            )
+            addView(webView)
+        }
+    }
+
+    private fun resolveInitialTab(intent: Intent?, savedInstanceState: Bundle?): AppTab {
+        intent?.getStringExtra(MediaPlaybackService.EXTRA_OPEN_TAB)?.let {
+            return AppTab.fromId(it)
+        }
+        savedInstanceState?.getString(KEY_SELECTED_TAB)?.let {
+            return AppTab.fromId(it)
+        }
+        return AppTab.fromId(prefs.getString(KEY_SELECTED_TAB, AppTab.MUSIC.id))
+    }
+
+    private fun selectTab(tab: AppTab) {
+        if (uiState.value.isFullscreen) {
+            exitFullscreen()
+        }
+        uiState.update { it.copy(selectedTab = tab) }
+        prefs.edit().putString(KEY_SELECTED_TAB, tab.id).apply()
+        applyTabVisibility(tab)
+
+        if (tab == AppTab.OFFLINE) {
+            lifecycleScope.launch { repository.scanDownloadedMusic() }
+        }
+    }
+
+    private fun applyTabVisibility(tab: AppTab) {
+        musicSwipeLayout.visibility = if (tab == AppTab.MUSIC) View.VISIBLE else View.GONE
+        moviesSwipeLayout.visibility = if (tab == AppTab.MOVIES) View.VISIBLE else View.GONE
+    }
+
+    private fun activeWebView(): WebView {
+        return if (uiState.value.selectedTab == AppTab.MOVIES) moviesWebView else musicWebView
+    }
+
+    private fun reloadActiveTab() {
+        val tab = uiState.value.selectedTab
+        if (!tab.isWebTab) return
+        updateTabError(tab, null)
+        activeWebView().reload()
+    }
+
+    private fun goHomeActiveTab() {
+        val tab = uiState.value.selectedTab
+        if (!tab.isWebTab) return
+        updateTabError(tab, null)
+        activeWebView().loadUrl(tab.url)
+    }
+
+    private fun retryActiveTab() {
+        val tab = uiState.value.selectedTab
+        if (!tab.isWebTab) return
+        val failedUrl = if (tab == AppTab.MUSIC) uiState.value.musicErrorUrl else uiState.value.moviesErrorUrl
+        updateTabError(tab, null)
+        if (!failedUrl.isNullOrBlank() && failedUrl.startsWith("https://")) {
+            activeWebView().loadUrl(failedUrl)
+        } else {
+            activeWebView().reload()
+        }
+    }
+
+    private fun setupBackNavigation() {
+        onBackPressedDispatcher.addCallback(
+            this,
+            object : OnBackPressedCallback(true) {
+                override fun handleOnBackPressed() {
+                    if (uiState.value.isFullscreen) {
+                        exitFullscreen()
+                        return
+                    }
+                    val tab = uiState.value.selectedTab
+                    if (tab.isWebTab) {
+                        val current = activeWebView()
+                        if (current.canGoBack()) {
+                            current.goBack()
+                            return
+                        }
+                    } else {
+                        selectTab(AppTab.MUSIC)
+                        return
+                    }
+                    isEnabled = false
+                    onBackPressedDispatcher.onBackPressed()
+                    isEnabled = true
+                }
+            },
+        )
+    }
+
+    // ---- Offline library & playlist actions ----
+
+    private fun observeRepository() {
+        lifecycleScope.launch {
+            launch {
+                repository.tracks.collect { tracks ->
+                    uiState.update { state ->
+                        state.copy(
+                            offlineTracks = tracks,
+                            isCurrentWebTrackFavorited = repository.isWebTrackFavorited(
+                                state.currentTrackTitle,
+                                state.currentTrackArtist,
+                            ),
+                        )
+                    }
+                }
+            }
+            launch {
+                repository.playlists.collect { playlists ->
+                    uiState.update { state ->
+                        state.copy(
+                            playlists = playlists,
+                            isCurrentWebTrackFavorited = repository.isWebTrackFavorited(
+                                state.currentTrackTitle,
+                                state.currentTrackArtist,
+                            ),
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchAudioImporter() {
+        audioPickerLauncher.launch(arrayOf("audio/*"))
+    }
+
+    private fun scanDownloadsManually() {
+        lifecycleScope.launch {
+            val added = repository.scanDownloadedMusic()
+            if (added > 0) {
+                showMessage(getString(R.string.offline_downloads_synced, added))
+            } else {
+                showMessage(getString(R.string.offline_downloads_up_to_date))
+            }
+        }
+    }
+
+    private fun playOfflineQueue(tracks: List<LocalTrack>, startIndex: Int) {
+        if (tracks.none { it.isPlayableOffline }) return
+        ensureNotificationPermission()
+        ensureServiceStarted()
+        uiState.update { it.copy(isMusicPlaying = false) }
+        mediaService?.playOfflineQueue(tracks, startIndex)
+    }
+
+    private fun shufflePlayOffline(tracks: List<LocalTrack>) {
+        val playable = tracks.filter { it.isPlayableOffline }
+        if (playable.isEmpty()) return
+        playOfflineQueue(playable.shuffled(), 0)
+    }
+
+    private fun toggleOfflinePlayPause() {
+        ensureNotificationPermission()
+        ensureServiceStarted()
+        mediaService?.toggleOfflinePlayPause()
+    }
+
+    private fun toggleFavoriteWebTrack() {
+        val state = uiState.value
+        if (state.currentTrackTitle.isBlank()) {
+            showMessage(getString(R.string.playlist_no_active_web_track))
+            return
+        }
+        lifecycleScope.launch {
+            val existing = state.offlineTracks.firstOrNull {
+                it.isWebBookmark &&
+                    it.title.equals(state.currentTrackTitle.trim(), ignoreCase = true) &&
+                    it.artist.equals(state.currentTrackArtist.trim().ifBlank { "StreamHub Music" }, ignoreCase = true)
+            }
+            if (existing != null && repository.isFavorite(existing.id)) {
+                repository.toggleFavorite(existing.id)
+                showMessage(getString(R.string.playlist_unfavorited))
+            } else {
+                repository.saveWebTrackBookmark(
+                    title = state.currentTrackTitle,
+                    artist = state.currentTrackArtist,
+                    album = state.currentTrackAlbum,
+                    url = musicWebView.url ?: AppTab.MUSIC.url,
+                )
+                showMessage(getString(R.string.playlist_favorited))
+            }
+        }
+    }
+
+    private fun toggleFavoriteTrack(track: LocalTrack) {
+        lifecycleScope.launch {
+            val nowFav = repository.toggleFavorite(track.id)
+            showMessage(
+                getString(if (nowFav) R.string.playlist_favorited else R.string.playlist_unfavorited),
+            )
+        }
+    }
+
+    private fun removeOfflineTrack(track: LocalTrack) {
+        lifecycleScope.launch {
+            if (uiState.value.offlinePlayer.currentTrack?.id == track.id) {
+                mediaService?.pauseOffline()
+            }
+            repository.removeTrack(track.id)
+            showMessage(getString(R.string.offline_track_removed))
+        }
+    }
+
+    private fun createPlaylist(name: String) {
+        lifecycleScope.launch {
+            val created = repository.createPlaylist(name)
+            if (created != null) {
+                showMessage(getString(R.string.playlist_created, created.name))
+            }
+        }
+    }
+
+    private fun renamePlaylist(playlistId: String, newName: String) {
+        lifecycleScope.launch { repository.renamePlaylist(playlistId, newName) }
+    }
+
+    private fun deletePlaylist(playlistId: String) {
+        lifecycleScope.launch { repository.deletePlaylist(playlistId) }
+    }
+
+    private fun addTrackToPlaylist(playlistId: String, track: LocalTrack) {
+        lifecycleScope.launch {
+            repository.addTrackToPlaylist(playlistId, track.id)
+            val name = uiState.value.playlists.firstOrNull { it.id == playlistId }?.name ?: "Playlist"
+            showMessage(getString(R.string.playlist_added_to, name))
+        }
+    }
+
+    private fun addTracksToPlaylist(playlistId: String, trackIds: List<String>) {
+        lifecycleScope.launch {
+            repository.addTracksToPlaylist(playlistId, trackIds)
+            val name = uiState.value.playlists.firstOrNull { it.id == playlistId }?.name ?: "Playlist"
+            showMessage(getString(R.string.playlist_added_to, name))
+        }
+    }
+
+    private fun removeTrackFromPlaylist(playlistId: String, trackId: String) {
+        lifecycleScope.launch { repository.removeTrackFromPlaylist(playlistId, trackId) }
+    }
+
+    private fun openWebTrackInMusic(track: LocalTrack) {
+        showMessage(getString(R.string.playlist_web_bookmark_notice))
+        selectTab(AppTab.MUSIC)
+        if (track.uriString.startsWith("https://") && WebViewConfigurator.isAllowedHost(android.net.Uri.parse(track.uriString).host, AppTab.MUSIC)) {
+            if (musicWebView.url != track.uriString) {
+                musicWebView.loadUrl(track.uriString)
+            }
+        }
+    }
+
+    // ---- Fullscreen video & PiP ----
+
+    override fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback) {
+        if (customView != null) {
+            callback.onCustomViewHidden()
+            return
+        }
+        customView = view
+        customViewCallback = callback
+        savedOrientation = requestedOrientation
+
+        if (uiState.value.selectedTab == AppTab.MOVIES) {
+            uiState.update { it.copy(isMovieVideoPlaying = true) }
+            pauseAllMusicForVideo()
+        }
+
+        fullscreenContainer.addView(
+            view,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            ),
+        )
+        fullscreenContainer.visibility = View.VISIBLE
+        uiState.update { it.copy(isFullscreen = true) }
+
+        window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+        hideSystemBars()
+    }
+
+    override fun onHideCustomView() {
+        exitFullscreen()
+    }
+
+    private fun exitFullscreen() {
+        val view = customView ?: return
+        fullscreenContainer.removeView(view)
+        fullscreenContainer.visibility = View.GONE
+        customView = null
+
+        try {
+            customViewCallback?.onCustomViewHidden()
+        } catch (_: Throwable) {
+            // Ignore callback errors during teardown
+        }
+        customViewCallback = null
+
+        window.clearFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        requestedOrientation = savedOrientation
+        showSystemBars()
+        uiState.update { it.copy(isFullscreen = false) }
+    }
+
+    private fun hideSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.systemBarsBehavior =
+            WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
+        controller.hide(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun showSystemBars() {
+        val controller = WindowCompat.getInsetsController(window, window.decorView)
+        controller.show(WindowInsetsCompat.Type.systemBars())
+    }
+
+    private fun enterVideoPipIfPossible() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+        ) {
+            val params = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+                .build()
+            enterPictureInPictureMode(params)
+        } else {
+            showMessage(getString(R.string.pip_not_supported))
+        }
+    }
+
+    // ---- WebViewConfigurator.TabWebCallbacks ----
+
+    override fun onProgressChanged(tab: AppTab, progress: Int) {
+        uiState.update { state ->
+            if (tab == AppTab.MUSIC) state.copy(musicProgress = progress)
+            else state.copy(moviesProgress = progress)
+        }
+    }
+
+    override fun onPageError(tab: AppTab, isError: Boolean, failedUrl: String?) {
+        updateTabError(tab, if (isError) (failedUrl ?: tab.url) else null)
+    }
+
+    override fun onExternalLinkError() {
+        showMessage(getString(R.string.external_link_unavailable))
+    }
+
+    override fun onBlockedRedirect(tab: AppTab, url: String) {
+        showMessage(getString(R.string.blocked_redirect))
+    }
+
+    override fun onDownloadEvent(messageRes: Int, fileName: String?, isAudio: Boolean) {
+        val message = if (fileName != null) getString(messageRes, fileName) else getString(messageRes)
+        showMessage(message)
+    }
+
+    override fun onPageFinished(tab: AppTab, view: WebView) {
+        // Bridge scripts are automatically injected in WebViewConfigurator
+    }
+
+    private fun updateTabError(tab: AppTab, errorUrl: String?) {
+        uiState.update { state ->
+            if (tab == AppTab.MUSIC) state.copy(musicErrorUrl = errorUrl)
+            else state.copy(moviesErrorUrl = errorUrl)
+        }
+    }
+
+    // ---- MediaPlaybackService binding & commands ----
+
+    private fun bindMediaService() {
+        val intent = Intent(this, MediaPlaybackService::class.java)
+        bindService(intent, serviceConnection, Context.BIND_AUTO_CREATE)
+    }
+
+    private fun ensureServiceStarted() {
+        val intent = Intent(this, MediaPlaybackService::class.java)
+        try {
+            startService(intent)
+        } catch (_: Exception) {
+            // Safe fallback if system restricts background service start
+        }
+    }
+
+    private fun observeMediaService(service: MediaPlaybackService) {
+        serviceStateJob?.cancel()
+        serviceStateJob = lifecycleScope.launch {
+            launch {
+                service.sleepTimerRemainingSeconds.collect { remaining ->
+                    uiState.update { it.copy(sleepTimerRemainingSeconds = remaining) }
+                }
+            }
+            launch {
+                service.offlinePlayerState.collect { offlineState ->
+                    uiState.update { it.copy(offlinePlayer = offlineState) }
+                }
+            }
+            launch {
+                service.activeSource.collect { source ->
+                    if (source == PlaybackSource.OFFLINE) {
+                        uiState.update { it.copy(isMusicPlaying = false) }
+                    }
+                }
+            }
+            launch {
+                service.trackState.collect { track ->
+                    if (service.activeSource.value == PlaybackSource.WEB_MUSIC) {
+                        uiState.update {
+                            it.copy(
+                                isMusicPlaying = track.isPlaying,
+                                currentTrackTitle = track.title,
+                                currentTrackArtist = track.artist,
+                                currentTrackAlbum = track.album,
+                                isCurrentWebTrackFavorited = repository.isWebTrackFavorited(
+                                    track.title,
+                                    track.artist,
+                                ),
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun pauseAllMusicForVideo() {
+        val wasAnyPlaying = uiState.value.isMusicPlaying || uiState.value.offlinePlayer.isPlaying
+        if (wasAnyPlaying) {
+            mediaService?.pauseForMoviesTab()
+            WebBridge.sendPause(musicWebView)
+            uiState.update { it.copy(isMusicPlaying = false) }
+            showMessage(getString(R.string.music_paused_for_video))
+        }
+    }
+
+    private fun startSleepTimer(minutes: Int) {
+        mediaService?.startSleepTimer(minutes)
+        showMessage(getString(R.string.sleep_timer_set, minutes))
+    }
+
+    private fun cancelSleepTimer() {
+        mediaService?.cancelSleepTimer()
+        showMessage(getString(R.string.sleep_timer_cancelled))
+    }
+
+    private fun ensureNotificationPermission() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU && !notificationPermissionRequested) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                notificationPermissionRequested = true
+                notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    override fun onCommandPlay() = WebBridge.sendPlay(musicWebView)
+    override fun onCommandPause() = WebBridge.sendPause(musicWebView)
+    override fun onCommandToggle() = WebBridge.sendTogglePlayPause(musicWebView)
+    override fun onCommandNext() = WebBridge.sendNext(musicWebView)
+    override fun onCommandPrevious() = WebBridge.sendPrevious(musicWebView)
+    override fun onCommandSeekTo(positionMs: Long) = WebBridge.sendSeekTo(musicWebView, positionMs)
+
+    override fun onSleepTimerExpired() {
+        showMessage(getString(R.string.sleep_timer_ended))
+    }
+
+    override fun onOfflinePlaybackError(message: String) {
+        showMessage(message)
+    }
+
+    override fun onOfflinePlaybackStarted() {
+        WebBridge.sendPause(musicWebView)
+    }
+
+    private fun showMessage(message: String) {
+        lifecycleScope.launch {
+            snackbarHostState.showSnackbar(message)
+        }
+    }
+
+    companion object {
+        private const val PREFS_NAME = "streamhub_prefs"
+        private const val KEY_SELECTED_TAB = "last_selected_tab"
+        private const val KEY_MUSIC_WEBVIEW_STATE = "music_webview_state"
+        private const val KEY_MOVIES_WEBVIEW_STATE = "movies_webview_state"
+    }
+}

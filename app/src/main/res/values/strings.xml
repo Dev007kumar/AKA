@@ -1,0 +1,100 @@
+<resources>
+    <string name="app_name">StreamHub</string>
+    <string name="tab_music">Music</string>
+    <string name="tab_movies">Movies</string>
+    <string name="tab_offline">Offline</string>
+    <string name="tab_playlists">Playlists</string>
+    <string name="music_url">https://music.ak1ra.de5.net/</string>
+    <string name="movies_url">https://www.movy.sx/</string>
+
+    <string name="notification_channel_name">Music Playback</string>
+    <string name="notification_channel_desc">Controls for background music playback</string>
+    <string name="notification_default_title">StreamHub Music</string>
+    <string name="notification_default_artist">Ready to play</string>
+
+    <string name="action_play">Play</string>
+    <string name="action_pause">Pause</string>
+    <string name="action_previous">Previous</string>
+    <string name="action_next">Next</string>
+    <string name="action_stop">Stop</string>
+    <string name="action_retry">Retry</string>
+    <string name="action_reload">Reload</string>
+    <string name="action_home">Home</string>
+    <string name="action_pip">Picture-in-Picture</string>
+    <string name="action_sleep_timer">Sleep timer</string>
+    <string name="action_cancel_timer">Turn off timer</string>
+    <string name="action_close">Close</string>
+    <string name="action_cancel">Cancel</string>
+    <string name="action_save">Save</string>
+    <string name="action_delete">Delete</string>
+    <string name="action_rename">Rename</string>
+    <string name="action_create">Create</string>
+    <string name="action_back">Back</string>
+    <string name="action_import_audio">Import Audio</string>
+    <string name="action_play_all">Play All</string>
+    <string name="action_shuffle">Shuffle</string>
+    <string name="action_repeat">Repeat</string>
+    <string name="action_favorite">Favorite</string>
+    <string name="action_add_to_playlist">Add to playlist</string>
+    <string name="action_add_tracks">Add Songs</string>
+    <string name="action_new_playlist">New Playlist</string>
+    <string name="action_remove">Remove</string>
+    <string name="action_scan_downloads">Scan Downloads</string>
+
+    <string name="offline_title">No Connection</string>
+    <string name="offline_subtitle">We couldn\'t reach this page. Check your internet connection and try again.</string>
+    <string name="offline_illustration_desc">Offline illustration showing disconnected signal, vinyl disc, and clapperboard</string>
+
+    <string name="offline_library_empty_title">No Offline Music Yet</string>
+    <string name="offline_library_empty_subtitle">Songs you download from the Music tab appear here automatically, or import audio files from your phone to listen offline.</string>
+    <string name="offline_search_hint">Search offline songs or artists…</string>
+    <string name="offline_no_search_results">No matching songs found</string>
+    <string name="offline_badge_downloaded">Downloaded</string>
+    <string name="offline_badge_local">On device</string>
+    <string name="offline_badge_web">Web favorite</string>
+    <string name="offline_imported_count">Added %1$d offline track(s)</string>
+    <string name="offline_downloads_synced">Found %1$d new download(s)</string>
+    <string name="offline_downloads_up_to_date">Offline downloads are up to date</string>
+    <string name="offline_playback_error">Couldn\'t play %1$s</string>
+    <string name="offline_track_removed">Removed from offline library</string>
+    <string name="offline_track_count">%1$d songs</string>
+    <string name="offline_single_track">1 song</string>
+    <string name="offline_header_subtitle">Play downloaded &amp; device music without internet</string>
+
+    <string name="playlist_favorites">Favorites</string>
+    <string name="playlist_favorites_desc">Your liked offline &amp; saved songs</string>
+    <string name="playlist_create_title">New Playlist</string>
+    <string name="playlist_rename_title">Rename Playlist</string>
+    <string name="playlist_name_hint">Playlist name</string>
+    <string name="playlist_delete_title">Delete playlist?</string>
+    <string name="playlist_delete_message">\"%1$s\" will be removed. Your audio files will stay safe in Offline Music.</string>
+    <string name="playlist_empty_tracks_title">This playlist is empty</string>
+    <string name="playlist_empty_tracks_subtitle">Add your favorite downloaded or imported songs to play them together anytime.</string>
+    <string name="playlist_added_to">Added to %1$s</string>
+    <string name="playlist_created">Created playlist \"%1$s\"</string>
+    <string name="playlist_favorited">Added to Favorites</string>
+    <string name="playlist_unfavorited">Removed from Favorites</string>
+    <string name="playlist_add_tracks_title">Add Songs to Playlist</string>
+    <string name="playlist_no_offline_to_add">Import or download audio in the Offline tab first.</string>
+    <string name="playlist_select_playlist">Add to Playlist</string>
+    <string name="playlist_no_active_web_track">Play a song in the Music tab first to save it</string>
+    <string name="playlist_open_in_music">Open in Music tab</string>
+    <string name="playlist_web_bookmark_notice">Saved from Music tab — opening Music tab</string>
+
+    <string name="download_started">Downloading %1$s</string>
+    <string name="download_audio_started">Downloading %1$s to Offline Music</string>
+    <string name="download_failed">Unable to start download</string>
+    <string name="external_link_unavailable">No app found to open this link</string>
+    <string name="blocked_redirect">Blocked redirect to external site</string>
+    <string name="music_paused_for_video">Music paused for video playback</string>
+    <string name="pip_not_supported">Picture-in-Picture isn\'t available on this device</string>
+    <string name="notification_permission_denied">Notifications disabled; background controls won\'t appear in the shade</string>
+
+    <string name="sleep_timer_title">Sleep Timer</string>
+    <string name="sleep_timer_subtitle">Automatically pause music after:</string>
+    <string name="sleep_timer_minutes">%1$d minutes</string>
+    <string name="sleep_timer_active">Pausing in %1$s</string>
+    <string name="sleep_timer_ended">Sleep timer paused music</string>
+    <string name="sleep_timer_set">Sleep timer set for %1$d min</string>
+    <string name="sleep_timer_cancelled">Sleep timer cancelled</string>
+</resources>
