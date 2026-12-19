@@ -2,9 +2,14 @@ package com.example
 
 import android.view.ViewGroup
 import android.widget.FrameLayout
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -38,6 +43,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Favorite
@@ -270,6 +276,7 @@ fun StreamHubScreen(
                             progress = activeProgress,
                             hasNavRail = useNavigationRail,
                             hasMusicDrawer = uiState.hasMusicDrawer,
+                            isMusicDrawerOpen = uiState.isMusicDrawerOpen,
                             isMusicPlaying = uiState.isMusicPlaying,
                             isOfflinePlaying = uiState.offlinePlayer.isPlaying,
                             isMovieVideoPlaying = uiState.isMovieVideoPlaying,
@@ -513,6 +520,7 @@ private fun StreamHubTopBar(
     progress: Int,
     hasNavRail: Boolean,
     hasMusicDrawer: Boolean,
+    isMusicDrawerOpen: Boolean,
     isMusicPlaying: Boolean,
     isOfflinePlaying: Boolean,
     isMovieVideoPlaying: Boolean,
@@ -562,16 +570,36 @@ private fun StreamHubTopBar(
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     if (showMusicDrawerButton) {
+                        val iconTint by animateColorAsState(
+                            targetValue = if (isMusicDrawerOpen) {
+                                MaterialTheme.colorScheme.primary
+                            } else {
+                                MaterialTheme.colorScheme.onSurface
+                            },
+                            animationSpec = tween(durationMillis = 200),
+                            label = "music_drawer_icon_tint",
+                        )
                         IconButton(
                             onClick = onToggleMusicSidebar,
                             modifier = Modifier.testTag("music_sidebar_button"),
                         ) {
-                            Icon(
-                                imageVector = Icons.Filled.Menu,
-                                contentDescription = stringResource(R.string.action_menu),
-                                tint = MaterialTheme.colorScheme.onSurface,
-                                modifier = Modifier.size(22.dp),
-                            )
+                            AnimatedContent(
+                                targetState = isMusicDrawerOpen,
+                                transitionSpec = {
+                                    (fadeIn(tween(180)) + scaleIn(initialScale = 0.78f, animationSpec = tween(180))) togetherWith
+                                        (fadeOut(tween(120)) + scaleOut(targetScale = 0.78f, animationSpec = tween(120)))
+                                },
+                                label = "music_drawer_icon_swap",
+                            ) { open ->
+                                Icon(
+                                    imageVector = if (open) Icons.Filled.Close else Icons.Filled.Menu,
+                                    contentDescription = stringResource(
+                                        if (open) R.string.action_close else R.string.action_menu,
+                                    ),
+                                    tint = iconTint,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                         }
                         Spacer(modifier = Modifier.width(2.dp))
                     } else {

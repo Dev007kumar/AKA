@@ -881,44 +881,98 @@ class WebBridge(
                             "html.sh-mobile-drawer-enabled [data-sh-scroll-x='1']::-webkit-scrollbar {",
                             "  display: none !important;",
                             "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-no-pl='1'] {",
+                            "  padding-left: 16px !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-no-ml='1'] {",
+                            "  margin-left: 0 !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-no-left='1'] {",
+                            "  left: 0 !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-full-w='1'] {",
+                            "  width: 100% !important;",
+                            "  max-width: 100% !important;",
+                            "  min-width: 0 !important;",
+                            "  flex: 1 1 100% !important;",
+                            "  box-sizing: border-box !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-collapse-grid='1'] {",
+                            "  display: block !important;",
+                            "  grid-template-columns: minmax(0, 1fr) !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-collapse-slot='1'] {",
+                            "  width: 0 !important;",
+                            "  min-width: 0 !important;",
+                            "  max-width: 0 !important;",
+                            "  flex: 0 0 0px !important;",
+                            "  padding: 0 !important;",
+                            "  margin: 0 !important;",
+                            "  border: 0 !important;",
+                            "  overflow: visible !important;",
+                            "  transform: none !important;",
+                            "  contain: none !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled [data-sh-hide-spacer='1'] {",
+                            "  display: none !important;",
+                            "}",
                             "html.sh-mobile-drawer-enabled [data-sh-sidebar='1'] {",
                             "  position: fixed !important;",
                             "  top: 0 !important;",
                             "  bottom: 0 !important;",
                             "  left: 0 !important;",
-                            "  width: min(280px, 82vw) !important;",
+                            "  width: min(286px, 82vw) !important;",
                             "  max-width: 82vw !important;",
                             "  min-width: 0 !important;",
                             "  height: 100vh !important;",
                             "  height: 100dvh !important;",
                             "  z-index: 9999 !important;",
-                            "  transform: translateX(-108%) !important;",
-                            "  transition: transform 0.24s cubic-bezier(0.22, 1, 0.36, 1) !important;",
+                            "  transform: translate3d(-104%, 0, 0) !important;",
+                            "  will-change: transform;",
+                            "  backface-visibility: hidden;",
+                            "  -webkit-backface-visibility: hidden;",
+                            "  contain: layout style;",
+                            "  overscroll-behavior: contain !important;",
                             "  overflow-y: auto !important;",
                             "  overflow-x: hidden !important;",
-                            "  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.65) !important;",
+                            "  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.5) !important;",
+                            "  pointer-events: none !important;",
+                            "  visibility: hidden;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled.sh-drawer-ready [data-sh-sidebar='1'] {",
+                            "  transition: transform 0.22s cubic-bezier(0.4, 0, 1, 1), visibility 0s linear 0.22s !important;",
                             "}",
                             "html.sh-mobile-drawer-enabled [data-sh-sidebar='1'][data-sh-bg-fallback='1'] {",
                             "  background-color: #16161d !important;",
                             "}",
                             "html.sh-mobile-drawer-enabled.sh-drawer-open [data-sh-sidebar='1'] {",
-                            "  transform: translateX(0) !important;",
+                            "  transform: translate3d(0, 0, 0) !important;",
+                            "  pointer-events: auto !important;",
+                            "  visibility: visible !important;",
+                            "  transition: transform 0.28s cubic-bezier(0.2, 0, 0, 1), visibility 0s linear 0s !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled.sh-drawer-dragging [data-sh-sidebar='1'] {",
+                            "  transition: none !important;",
+                            "  visibility: visible !important;",
                             "}",
                             "#sh-drawer-backdrop {",
                             "  position: fixed !important;",
                             "  inset: 0 !important;",
-                            "  background: rgba(0, 0, 0, 0.58) !important;",
+                            "  background: rgba(0, 0, 0, 0.56) !important;",
                             "  z-index: 9998 !important;",
                             "  opacity: 0 !important;",
+                            "  will-change: opacity;",
                             "  pointer-events: none !important;",
-                            "  transition: opacity 0.2s ease !important;",
+                            "  touch-action: none !important;",
+                            "  transition: opacity 0.22s ease !important;",
                             "}",
                             "html.sh-mobile-drawer-enabled.sh-drawer-open #sh-drawer-backdrop {",
                             "  opacity: 1 !important;",
                             "  pointer-events: auto !important;",
+                            "  transition: opacity 0.28s cubic-bezier(0.2, 0, 0, 1) !important;",
                             "}",
-                            "html.sh-mobile-drawer-enabled.sh-drawer-open body {",
-                            "  overflow: hidden !important;",
+                            "html.sh-mobile-drawer-enabled.sh-drawer-dragging #sh-drawer-backdrop {",
+                            "  transition: none !important;",
                             "}"
                         ].join("\n");
                         head.appendChild(style);
@@ -948,17 +1002,36 @@ class WebBridge(
                     } catch (e) {}
                 }
 
+                var isDrawerAnimating = false;
+                var drawerAnimTimer = null;
+
                 function setMobileSidebarOpen(open) {
                     var html = document.documentElement;
                     if (!html) return;
                     var hasDrawer = html.classList.contains("sh-mobile-drawer-enabled");
                     var nextOpen = !!(open && hasDrawer);
+                    isDrawerAnimating = true;
+                    if (drawerAnimTimer) clearTimeout(drawerAnimTimer);
+                    drawerAnimTimer = setTimeout(function() {
+                        isDrawerAnimating = false;
+                    }, 340);
+
+                    if (detectedSidebarEl) {
+                        detectedSidebarEl.style.removeProperty("transform");
+                    }
+                    var bd = document.getElementById("sh-drawer-backdrop");
+                    if (bd) bd.style.removeProperty("opacity");
+                    html.classList.remove("sh-drawer-dragging");
+
+                    postSidebarState(hasDrawer, nextOpen);
                     if (nextOpen) {
-                        html.classList.add("sh-drawer-open");
+                        html.classList.add("sh-drawer-ready");
+                        requestAnimationFrame(function() {
+                            html.classList.add("sh-drawer-open");
+                        });
                     } else {
                         html.classList.remove("sh-drawer-open");
                     }
-                    postSidebarState(hasDrawer, nextOpen);
                 }
 
                 function toggleMobileSidebar() {
@@ -1054,6 +1127,77 @@ class WebBridge(
                 function attachSidebarAutoClose(sidebar) {
                     if (!sidebar || sidebar.__shCloseBound) return;
                     sidebar.__shCloseBound = true;
+
+                    // Swipe left to close smoothly with finger tracking
+                    var startX = 0;
+                    var startY = 0;
+                    var lastX = 0;
+                    var lastTime = 0;
+                    var isDragging = false;
+                    var axisLocked = false;
+                    var drawerWidth = 280;
+
+                    sidebar.addEventListener("touchstart", function(ev) {
+                        var html = document.documentElement;
+                        if (!html || !html.classList.contains("sh-drawer-open")) return;
+                        if (!ev.touches || ev.touches.length !== 1) return;
+                        startX = ev.touches[0].clientX;
+                        startY = ev.touches[0].clientY;
+                        lastX = startX;
+                        lastTime = Date.now();
+                        drawerWidth = Math.max(sidebar.getBoundingClientRect().width || 280, 180);
+                        isDragging = false;
+                        axisLocked = false;
+                    }, { passive: true });
+
+                    sidebar.addEventListener("touchmove", function(ev) {
+                        var html = document.documentElement;
+                        if (!html || !html.classList.contains("sh-drawer-open")) return;
+                        if (!ev.touches || ev.touches.length !== 1) return;
+                        var curX = ev.touches[0].clientX;
+                        var curY = ev.touches[0].clientY;
+                        var dx = curX - startX;
+                        var dy = curY - startY;
+                        if (!axisLocked) {
+                            if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+                            axisLocked = true;
+                            if (Math.abs(dx) > Math.abs(dy) && dx < 0) {
+                                isDragging = true;
+                                html.classList.add("sh-drawer-dragging");
+                            }
+                        }
+                        if (!isDragging) return;
+                        var clampedDx = Math.min(0, Math.max(-drawerWidth, dx));
+                        sidebar.style.setProperty("transform", "translate3d(" + clampedDx + "px, 0, 0)", "important");
+                        var progress = 1 + (clampedDx / drawerWidth);
+                        var bd = document.getElementById("sh-drawer-backdrop");
+                        if (bd) bd.style.setProperty("opacity", String(Math.max(0, Math.min(1, progress))), "important");
+                        lastX = curX;
+                        lastTime = Date.now();
+                    }, { passive: true });
+
+                    function finishDrag() {
+                        if (!isDragging) return;
+                        var html = document.documentElement;
+                        var totalDx = lastX - startX;
+                        var dt = Math.max(1, Date.now() - lastTime);
+                        var fastSwipeLeft = totalDx < -24 && dt < 120;
+                        isDragging = false;
+                        axisLocked = false;
+                        sidebar.style.removeProperty("transform");
+                        var bd = document.getElementById("sh-drawer-backdrop");
+                        if (bd) bd.style.removeProperty("opacity");
+                        if (html) html.classList.remove("sh-drawer-dragging");
+                        if (totalDx < -drawerWidth * 0.28 || fastSwipeLeft) {
+                            setMobileSidebarOpen(false);
+                        } else {
+                            setMobileSidebarOpen(true);
+                        }
+                    }
+
+                    sidebar.addEventListener("touchend", finishDrag, { passive: true });
+                    sidebar.addEventListener("touchcancel", finishDrag, { passive: true });
+
                     sidebar.addEventListener("click", function(ev) {
                         var html = document.documentElement;
                         if (!html || !html.classList.contains("sh-drawer-open")) return;
@@ -1069,7 +1213,7 @@ class WebBridge(
                                 if (hasPopup !== null) return;
                                 setTimeout(function() {
                                     setMobileSidebarOpen(false);
-                                }, 140);
+                                }, 90);
                                 return;
                             }
                             el = el.parentElement;
@@ -1098,19 +1242,147 @@ class WebBridge(
                     }
                 }
 
+                function collapseLeftGap(sidebar, vw, vh) {
+                    if (!sidebar) return;
+
+                    // 1. Collapse any ancestor wrapper(s) strictly wrapping the sidebar so no empty flex/grid slot remains
+                    var slot = sidebar.parentElement;
+                    while (slot && slot !== document.body && slot !== document.documentElement) {
+                        var sr = slot.getBoundingClientRect();
+                        if (sr.width >= 60 && sr.width <= vw * 0.62 && sr.left <= 32 && sr.height >= vh * 0.4) {
+                            var hasOtherContent = false;
+                            for (var sc = 0; sc < slot.children.length; sc++) {
+                                var child = slot.children[sc];
+                                if (child === sidebar || child.contains(sidebar)) continue;
+                                var cTag = (child.tagName || "").toUpperCase();
+                                if (cTag === "SCRIPT" || cTag === "STYLE") continue;
+                                var cr = child.getBoundingClientRect();
+                                if (cr.width > 120 && cr.left > 40) {
+                                    hasOtherContent = true;
+                                    break;
+                                }
+                            }
+                            if (!hasOtherContent) {
+                                slot.setAttribute("data-sh-collapse-slot", "1");
+                                slot = slot.parentElement;
+                                continue;
+                            }
+                        }
+                        break;
+                    }
+
+                    // 2. Check the sidebar's ancestor chain for a CSS grid/flex shell reserving a left column
+                    var anc = sidebar.parentElement;
+                    var depth = 0;
+                    while (anc && anc !== document.documentElement && depth < 6) {
+                        var acs = getComputedStyle(anc);
+                        if ((acs.display === "grid" || acs.display === "inline-grid") && acs.gridTemplateColumns) {
+                            var tracks = acs.gridTemplateColumns.trim().split(/\s+/);
+                            if (tracks.length >= 2) {
+                                var firstTrackPx = parseFloat(tracks[0]) || 0;
+                                if (firstTrackPx >= 60) {
+                                    anc.setAttribute("data-sh-collapse-grid", "1");
+                                }
+                            }
+                        }
+                        var aPadLeft = parseFloat(acs.paddingLeft) || 0;
+                        if (aPadLeft >= 60) anc.setAttribute("data-sh-no-pl", "1");
+                        var aMarLeft = parseFloat(acs.marginLeft) || 0;
+                        if (aMarLeft >= 60) anc.setAttribute("data-sh-no-ml", "1");
+
+                        // Collapse any pure empty left spacer siblings inside flex/grid ancestors
+                        if (anc.children && anc.children.length >= 2) {
+                            for (var k = 0; k < anc.children.length; k++) {
+                                var sib = anc.children[k];
+                                if (sib === sidebar || sib.id === "sh-drawer-backdrop") continue;
+                                var sTag = (sib.tagName || "").toUpperCase();
+                                if (sTag === "SCRIPT" || sTag === "STYLE") continue;
+                                var sibRect = sib.getBoundingClientRect();
+                                if (sib.contains(sidebar)) {
+                                    if (sibRect.width >= 60 && sibRect.width <= vw * 0.62 && sibRect.left <= 32) {
+                                        sib.setAttribute("data-sh-collapse-slot", "1");
+                                    }
+                                    continue;
+                                }
+                                if (
+                                    sibRect.left <= 32 &&
+                                    sibRect.width >= 60 &&
+                                    sibRect.width <= vw * 0.62 &&
+                                    sibRect.height >= vh * 0.4 &&
+                                    ((sib.textContent || "").trim().length === 0) &&
+                                    !sib.querySelector("img, svg, canvas, video, audio, input, button, a")
+                                ) {
+                                    sib.setAttribute("data-sh-hide-spacer", "1");
+                                }
+                            }
+                        }
+                        anc = anc.parentElement;
+                        depth++;
+                    }
+
+                    // 3. Measure primary visible content; if it is still pushed right (>= 48px), strip the offending offset
+                    var primaryCandidates = document.querySelectorAll("main, [role='main'], h1, h2, section, article");
+                    for (var p = 0; p < primaryCandidates.length; p++) {
+                        var el = primaryCandidates[p];
+                        if (sidebar.contains(el) || el.contains(sidebar) || el.id === "sh-drawer-backdrop") continue;
+                        var pr = el.getBoundingClientRect();
+                        if (pr.width < 100 || pr.height < 24 || pr.bottom < 0 || pr.top > vh * 0.75) continue;
+                        if (pr.left < 48) break; // Content already fills left edge
+
+                        var node = el;
+                        var nDepth = 0;
+                        while (node && node !== document.documentElement && nDepth < 8) {
+                            if (node !== sidebar && !node.contains(sidebar)) {
+                                var ncs = getComputedStyle(node);
+                                var nPadLeft = parseFloat(ncs.paddingLeft) || 0;
+                                if (nPadLeft >= 60) node.setAttribute("data-sh-no-pl", "1");
+                                var nMarLeft = parseFloat(ncs.marginLeft) || 0;
+                                if (nMarLeft >= 60) node.setAttribute("data-sh-no-ml", "1");
+                                if (ncs.position !== "static") {
+                                    var nLeft = parseFloat(ncs.left) || 0;
+                                    if (nLeft >= 60) node.setAttribute("data-sh-no-left", "1");
+                                }
+                                var nr = node.getBoundingClientRect();
+                                if (nr.left >= 48 && nr.width < vw - 36) {
+                                    node.setAttribute("data-sh-full-w", "1");
+                                }
+                            } else {
+                                var pcs = getComputedStyle(node);
+                                if ((pcs.display === "grid" || pcs.display === "inline-grid") && pcs.gridTemplateColumns) {
+                                    var pTracks = pcs.gridTemplateColumns.trim().split(/\s+/);
+                                    if (pTracks.length >= 2 && (parseFloat(pTracks[0]) || 0) >= 60) {
+                                        node.setAttribute("data-sh-collapse-grid", "1");
+                                    }
+                                }
+                                var pPadLeft = parseFloat(pcs.paddingLeft) || 0;
+                                if (pPadLeft >= 60) node.setAttribute("data-sh-no-pl", "1");
+                                var pMarLeft = parseFloat(pcs.marginLeft) || 0;
+                                if (pMarLeft >= 60) node.setAttribute("data-sh-no-ml", "1");
+                            }
+                            node = node.parentElement;
+                            nDepth++;
+                        }
+                        break;
+                    }
+                }
+
                 function clearMobileLayoutFix() {
                     var html = document.documentElement;
                     if (!html) return;
                     html.classList.remove("sh-mobile-drawer-enabled");
                     html.classList.remove("sh-drawer-open");
+                    html.classList.remove("sh-drawer-ready");
+                    html.classList.remove("sh-drawer-dragging");
                     postSidebarState(false, false);
                 }
 
                 function applyMobileLayoutFix() {
                     try {
+                        if (isDrawerAnimating) return;
                         ensureMobileViewportMeta();
                         var vw = window.innerWidth || document.documentElement.clientWidth || 0;
-                        if (vw <= 0) return;
+                        var vh = window.innerHeight || document.documentElement.clientHeight || 0;
+                        if (vw <= 0 || vh <= 0) return;
 
                         if (vw >= MOBILE_BREAKPOINT) {
                             clearMobileLayoutFix();
@@ -1148,11 +1420,6 @@ class WebBridge(
                                 var tag = (kid.tagName || "").toUpperCase();
                                 if (tag === "SCRIPT" || tag === "STYLE") continue;
                                 kid.setAttribute("data-sh-main", "1");
-                                var padLeft = parseFloat(getComputedStyle(kid).paddingLeft) || 0;
-                                if (padLeft > 64) {
-                                    kid.style.setProperty("padding-left", "12px", "important");
-                                }
-                                fixMainOverflows(kid);
                             }
                         }
 
@@ -1160,6 +1427,28 @@ class WebBridge(
                         var html = document.documentElement;
                         var wasEnabled = html.classList.contains("sh-mobile-drawer-enabled");
                         html.classList.add("sh-mobile-drawer-enabled");
+
+                        // Force reflow after detaching sidebar, then collapse any remaining empty left gap
+                        void document.body.offsetHeight;
+                        collapseLeftGap(sidebar, vw, vh);
+
+                        // Enable transitions only after initial collapsed state is painted (prevents flash-slide on load)
+                        if (!wasEnabled) {
+                            requestAnimationFrame(function() {
+                                requestAnimationFrame(function() {
+                                    html.classList.add("sh-drawer-ready");
+                                });
+                            });
+                        }
+
+                        // Fix horizontal overflows inside main now that full width is restored
+                        var mainNodes = document.querySelectorAll("[data-sh-main='1'], main, [role='main']");
+                        for (var m = 0; m < mainNodes.length; m++) {
+                            if (!sidebar.contains(mainNodes[m])) {
+                                fixMainOverflows(mainNodes[m]);
+                            }
+                        }
+
                         var isOpen = html.classList.contains("sh-drawer-open");
                         if (!wasEnabled) isOpen = false;
                         postSidebarState(true, isOpen);
@@ -1181,6 +1470,12 @@ class WebBridge(
 
                 window.addEventListener("resize", function() {
                     scheduleMobileLayoutFix(120);
+                });
+                window.addEventListener("popstate", function() {
+                    scheduleMobileLayoutFix(200);
+                });
+                window.addEventListener("hashchange", function() {
+                    scheduleMobileLayoutFix(200);
                 });
 
                 try {
