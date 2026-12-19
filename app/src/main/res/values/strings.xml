@@ -95,6 +95,7 @@
     <string name="music_paused_for_video">Music paused for video playback</string>
     <string name="pip_not_supported">Picture-in-Picture isn\'t available on this device</string>
     <string name="notification_permission_denied">Notifications disabled; background controls won\'t appear in the shade</string>
+    <string name="storage_permission_denied">Storage permission denied; songs will still save inside StreamHub\'s Offline folder</string>
 
     <string name="sleep_timer_title">Sleep Timer</string>
     <string name="sleep_timer_subtitle">Automatically pause music after:</string>

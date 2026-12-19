@@ -1,11 +1,15 @@
 package com.example
 
+import android.Manifest
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.database.Cursor
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.media.MediaExtractor
+import android.media.MediaFormat
 import android.media.MediaMetadataRetriever
 import android.media.MediaScannerConnection
 import android.net.Uri
@@ -13,6 +17,7 @@ import android.os.Build
 import android.os.Environment
 import android.provider.MediaStore
 import android.provider.OpenableColumns
+import androidx.core.content.ContextCompat
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -60,7 +65,7 @@ class LocalMusicRepository(private val context: Context) {
         artistHint: String = "",
         albumHint: String = "",
     ): LocalTrack? = withContext(Dispatchers.IO) {
-        if (!tempFile.exists() || tempFile.length() <= 0L || looksLikeTextErrorPage(tempFile)) {
+        if (!tempFile.exists() || tempFile.length() <= 0L || looksLikeTextErrorPage(tempFile) || !hasPlayableAudioTrack(tempFile)) {
             tempFile.delete()
             return@withContext null
         }
@@ -69,8 +74,14 @@ class LocalMusicRepository(private val context: Context) {
             ?: File(context.filesDir, "music")
         musicDir.mkdirs()
 
-        val ext = guessAudioExtension(requestedFileName, mimeType)
-        val safeName = sanitizeFileName(requestedFileName, ext)
+        val detectedExt = detectAudioExtensionFromMagicBytes(tempFile)
+        val ext = detectedExt ?: guessAudioExtension(requestedFileName, mimeType)
+        val baseName = if (detectedExt != null && requestedFileName.contains('.')) {
+            "${requestedFileName.substringBeforeLast('.')}.$detectedExt"
+        } else {
+            requestedFileName
+        }
+        val safeName = sanitizeFileName(baseName, ext)
         var targetFile = File(musicDir, safeName)
         if (targetFile.exists()) {
             val stem = targetFile.nameWithoutExtension
@@ -151,11 +162,38 @@ class LocalMusicRepository(private val context: Context) {
                 // App-scoped file remains safely playable offline inside StreamHub
             }
         } else {
+            val scanPaths = mutableListOf(file.absolutePath)
+            val hasWritePermission = ContextCompat.checkSelfPermission(
+                context,
+                Manifest.permission.WRITE_EXTERNAL_STORAGE,
+            ) == PackageManager.PERMISSION_GRANTED
+            if (hasWritePermission) {
+                try {
+                    val publicDir = File(
+                        Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_MUSIC),
+                        "StreamHub",
+                    )
+                    if (publicDir.exists() || publicDir.mkdirs()) {
+                        var publicFile = File(publicDir, file.name)
+                        if (publicFile.exists()) {
+                            val ext = file.extension.ifBlank { "mp3" }
+                            publicFile = File(
+                                publicDir,
+                                "${file.nameWithoutExtension}_${System.currentTimeMillis() % 100000}.$ext",
+                            )
+                        }
+                        file.copyTo(publicFile, overwrite = false)
+                        scanPaths.add(publicFile.absolutePath)
+                    }
+                } catch (_: Exception) {
+                    // App-scoped file remains safely playable offline inside StreamHub
+                }
+            }
             try {
                 MediaScannerConnection.scanFile(
                     context,
-                    arrayOf(file.absolutePath),
-                    arrayOf(resolvedMime),
+                    scanPaths.toTypedArray(),
+                    Array(scanPaths.size) { resolvedMime },
                     null,
                 )
             } catch (_: Exception) {
@@ -177,7 +215,10 @@ class LocalMusicRepository(private val context: Context) {
         var addedCount = 0
 
         val files = musicDir.listFiles()
-            ?.filter { it.isFile && isAudioFileName(it.name) && it.length() > 0L && !looksLikeTextErrorPage(it) }
+            ?.filter {
+                it.isFile && isAudioFileName(it.name) && it.length() > 0L &&
+                    !looksLikeTextErrorPage(it) && hasPlayableAudioTrack(it)
+            }
             ?.sortedByDescending { it.lastModified() }
             .orEmpty()
 
@@ -199,7 +240,8 @@ class LocalMusicRepository(private val context: Context) {
             if (track.isDownloaded && track.uriString.startsWith("file://")) {
                 val path = Uri.parse(track.uriString).path
                 val file = path?.let { File(it) }
-                file != null && file.exists() && file.length() > 0L && !looksLikeTextErrorPage(file)
+                file != null && file.exists() && file.length() > 0L &&
+                    !looksLikeTextErrorPage(file) && hasPlayableAudioTrack(file)
             } else {
                 true
             }
@@ -859,16 +901,69 @@ class LocalMusicRepository(private val context: Context) {
 
         fun looksLikeTextErrorPage(file: File): Boolean {
             return try {
-                val buf = ByteArray(128)
+                val buf = ByteArray(160)
                 val read = FileInputStream(file).use { it.read(buf) }
                 if (read <= 0) return true
                 val head = String(buf, 0, read, Charsets.UTF_8).trimStart().lowercase(Locale.ROOT)
                 head.startsWith("<!doctype html") ||
                     head.startsWith("<html") ||
+                    head.startsWith("<?xml") ||
+                    head.startsWith("<error") ||
+                    head.startsWith("#extm3u") ||
                     head.startsWith("{\"error") ||
-                    head.startsWith("{\"message")
+                    head.startsWith("{\"message") ||
+                    (file.length() < 8192L && (head.startsWith("{") || head.startsWith("[")))
             } catch (_: Exception) {
                 false
+            }
+        }
+
+        fun hasPlayableAudioTrack(file: File): Boolean {
+            val extractor = MediaExtractor()
+            return try {
+                extractor.setDataSource(file.absolutePath)
+                var hasAudio = false
+                for (i in 0 until extractor.trackCount) {
+                    val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME).orEmpty()
+                    if (mime.startsWith("audio/")) {
+                        hasAudio = true
+                        break
+                    }
+                }
+                hasAudio
+            } catch (_: Exception) {
+                false
+            } finally {
+                try {
+                    extractor.release()
+                } catch (_: Exception) {
+                    // Ignore
+                }
+            }
+        }
+
+        fun detectAudioExtensionFromMagicBytes(file: File): String? {
+            return try {
+                val b = ByteArray(16)
+                val read = FileInputStream(file).use { it.read(b) }
+                if (read < 4) return null
+                when {
+                    b[0] == 'f'.code.toByte() && b[1] == 'L'.code.toByte() &&
+                        b[2] == 'a'.code.toByte() && b[3] == 'C'.code.toByte() -> "flac"
+                    b[0] == 'O'.code.toByte() && b[1] == 'g'.code.toByte() &&
+                        b[2] == 'g'.code.toByte() && b[3] == 'S'.code.toByte() -> "ogg"
+                    b[0] == 'R'.code.toByte() && b[1] == 'I'.code.toByte() &&
+                        b[2] == 'F'.code.toByte() && b[3] == 'F'.code.toByte() -> "wav"
+                    read >= 12 && b[4] == 'f'.code.toByte() && b[5] == 't'.code.toByte() &&
+                        b[6] == 'y'.code.toByte() && b[7] == 'p'.code.toByte() -> "m4a"
+                    b[0] == 0x1A.toByte() && b[1] == 0x45.toByte() &&
+                        b[2] == 0xDF.toByte() && b[3] == 0xA3.toByte() -> "webm"
+                    (b[0] == 'I'.code.toByte() && b[1] == 'D'.code.toByte() && b[2] == '3'.code.toByte()) ||
+                        (b[0] == 0xFF.toByte() && (b[1].toInt() and 0xE0) == 0xE0) -> "mp3"
+                    else -> null
+                }
+            } catch (_: Exception) {
+                null
             }
         }
     }

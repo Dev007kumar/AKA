@@ -1,14 +1,16 @@
 package com.example
 
 import android.content.Context
-import android.media.AudioAttributes
-import android.media.MediaPlayer
-import android.media.PlaybackParams
 import android.media.audiofx.Equalizer
 import android.net.Uri
-import java.io.File
-import java.io.FileInputStream
-import kotlin.math.abs
+import android.util.Log
+import androidx.media3.common.AudioAttributes
+import androidx.media3.common.C
+import androidx.media3.common.MediaItem
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
+import androidx.media3.common.Player
+import androidx.media3.exoplayer.ExoPlayer
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
@@ -20,11 +22,12 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /**
- * Native MediaPlayer wrapper handling offline downloaded & imported audio queues with:
- * - Play Next, Add to Queue, drag/button reordering, remove, and jump
+ * Jetpack Media3 ExoPlayer wrapper handling offline downloaded & imported audio queues with:
+ * - Broad codec/container support (MP3, M4A, AAC, FLAC, WAV, OGG, Opus, WebM, fMP4)
+ * - Play Next, Add to Queue, reordering, remove, and jump
  * - Playback speed (0.75x - 2.0x)
  * - Built-in system Equalizer with presets and per-band gain control
- * - Shuffle, repeat modes, async preparation, seek, and live progress updates
+ * - Shuffle, repeat modes, seek, and live progress updates
  */
 class OfflineAudioPlayer(
     private val context: Context,
@@ -38,18 +41,98 @@ class OfflineAudioPlayer(
         fun onOfflineError(message: String)
     }
 
-    private var mediaPlayer: MediaPlayer? = null
+    private var exoPlayer: ExoPlayer? = null
     private var equalizer: Equalizer? = null
-    private var isPrepared = false
+    private var lastAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var tickerJob: Job? = null
 
     private var savedEqEnabled = false
     private var savedEqPreset = "Flat"
     private var savedEqLevels = mutableMapOf<Int, Int>()
-    private var hasAppliedCustomSpeed = false
 
     private val _state = MutableStateFlow(OfflinePlayerState())
     val state: StateFlow<OfflinePlayerState> = _state.asStateFlow()
+
+    private fun ensurePlayer(): ExoPlayer {
+        exoPlayer?.let { return it }
+        val attrs = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MUSIC)
+            .build()
+        return ExoPlayer.Builder(context)
+            .setAudioAttributes(attrs, /* handleAudioFocus = */ false)
+            .build()
+            .apply {
+                addListener(playerListener)
+                exoPlayer = this
+            }
+    }
+
+    private val playerListener = object : Player.Listener {
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            val player = exoPlayer ?: return
+            when (playbackState) {
+                Player.STATE_BUFFERING -> {
+                    _state.update { it.copy(isBuffering = true) }
+                }
+                Player.STATE_READY -> {
+                    val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
+                        ?: _state.value.currentTrack?.durationMs
+                        ?: 0L
+                    _state.update {
+                        it.copy(
+                            isBuffering = false,
+                            durationMs = dur,
+                            errorMessage = null,
+                        )
+                    }
+                    val sessionId = player.audioSessionId
+                    if (sessionId != C.AUDIO_SESSION_ID_UNSET && sessionId > 0 && sessionId != lastAudioSessionId) {
+                        lastAudioSessionId = sessionId
+                        attachEqualizer(sessionId)
+                    }
+                }
+                Player.STATE_ENDED -> {
+                    handleTrackCompletion()
+                }
+                Player.STATE_IDLE -> {
+                    _state.update { it.copy(isBuffering = false) }
+                }
+            }
+        }
+
+        override fun onIsPlayingChanged(isPlaying: Boolean) {
+            _state.update { it.copy(isPlaying = isPlaying) }
+            if (isPlaying) {
+                startTicker()
+            } else {
+                stopTicker()
+            }
+            listener.onOfflinePlaybackStateChanged(isPlaying)
+        }
+
+        override fun onPlayerError(error: PlaybackException) {
+            val track = _state.value.currentTrack
+            Log.w(
+                "OfflineAudioPlayer",
+                "ExoPlayer error code=${error.errorCodeName} msg=${error.message} uri=${track?.uriString}",
+            )
+            stopTicker()
+            val msg = context.getString(
+                R.string.offline_playback_error,
+                track?.title ?: "track",
+            )
+            _state.update {
+                it.copy(
+                    isBuffering = false,
+                    isPlaying = false,
+                    errorMessage = msg,
+                )
+            }
+            listener.onOfflinePlaybackStateChanged(false)
+            listener.onOfflineError(msg)
+        }
+    }
 
     fun playQueue(tracks: List<LocalTrack>, startIndex: Int = 0) {
         val playable = tracks.filter { it.isPlayableOffline }
@@ -149,13 +232,10 @@ class OfflineAudioPlayer(
     }
 
     fun togglePlayPause() {
-        val current = _state.value
-        val player = mediaPlayer
-        if (player == null || !isPrepared) {
-            val track = current.currentTrack
-            if (track != null) {
-                loadAndPlay(track)
-            }
+        val player = exoPlayer
+        if (player == null || player.mediaItemCount == 0) {
+            val track = _state.value.currentTrack
+            if (track != null) loadAndPlay(track)
             return
         }
         if (player.isPlaying) {
@@ -166,46 +246,34 @@ class OfflineAudioPlayer(
     }
 
     fun resume() {
-        val player = mediaPlayer ?: return
-        if (!isPrepared) return
-        if (!player.isPlaying) {
-            player.start()
-            val targetSpeed = _state.value.playbackSpeed
-            if (hasAppliedCustomSpeed || abs(targetSpeed - 1.0f) >= 0.01f) {
-                applyPlaybackSpeedInternal(player, targetSpeed)
-            }
-            _state.update { it.copy(isPlaying = true, errorMessage = null) }
-            startTicker()
-            listener.onOfflinePlaybackStateChanged(true)
+        val player = exoPlayer ?: return
+        if (player.playbackState == Player.STATE_ENDED) {
+            player.seekTo(0L)
         }
+        player.playWhenReady = true
+        player.play()
     }
 
     fun pause() {
-        val player = mediaPlayer ?: return
-        if (isPrepared && player.isPlaying) {
-            player.pause()
-        }
+        exoPlayer?.pause()
         stopTicker()
         _state.update { it.copy(isPlaying = false) }
         listener.onOfflinePlaybackStateChanged(false)
     }
 
     fun seekTo(positionMs: Long) {
-        val player = mediaPlayer ?: return
-        if (!isPrepared) return
-        val clamped = positionMs.coerceIn(0L, player.duration.toLong().coerceAtLeast(0L))
-        player.seekTo(clamped.toInt())
+        val player = exoPlayer ?: return
+        val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET } ?: _state.value.durationMs
+        val clamped = positionMs.coerceIn(0L, dur.coerceAtLeast(0L))
+        player.seekTo(clamped)
         _state.update { it.copy(positionMs = clamped) }
-        listener.onOfflinePositionChanged(clamped, player.duration.toLong().coerceAtLeast(0L))
+        listener.onOfflinePositionChanged(clamped, dur)
     }
 
     fun setPlaybackSpeed(speed: Float) {
         val clamped = speed.coerceIn(0.5f, 2.0f)
         _state.update { it.copy(playbackSpeed = clamped) }
-        val player = mediaPlayer
-        if (player != null && isPrepared && player.isPlaying) {
-            applyPlaybackSpeedInternal(player, clamped)
-        }
+        exoPlayer?.playbackParameters = PlaybackParameters(clamped)
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
@@ -245,8 +313,7 @@ class OfflineAudioPlayer(
     fun applyEqualizerPreset(presetName: String) {
         savedEqPreset = presetName
         val eqState = _state.value.equalizer
-        val bandCount = eqState.bands.size
-        if (bandCount == 0) return
+        if (eqState.bands.isEmpty()) return
 
         val profile: List<Float> = when (presetName) {
             "Bass" -> listOf(0.65f, 0.45f, 0.0f, -0.1f, 0.05f)
@@ -301,7 +368,7 @@ class OfflineAudioPlayer(
         val s = _state.value
         if (s.queue.isEmpty()) return
 
-        if (s.positionMs > 3000L && isPrepared) {
+        if (s.positionMs > 3000L) {
             seekTo(0L)
             return
         }
@@ -321,7 +388,8 @@ class OfflineAudioPlayer(
 
     fun stop() {
         stopTicker()
-        releasePlayer()
+        exoPlayer?.stop()
+        exoPlayer?.clearMediaItems()
         _state.update {
             it.copy(
                 isPlaying = false,
@@ -334,13 +402,15 @@ class OfflineAudioPlayer(
 
     fun release() {
         stopTicker()
-        releasePlayer()
+        releaseEqualizer()
+        exoPlayer?.removeListener(playerListener)
+        exoPlayer?.release()
+        exoPlayer = null
+        lastAudioSessionId = C.AUDIO_SESSION_ID_UNSET
     }
 
     private fun loadAndPlay(track: LocalTrack) {
         stopTicker()
-        releasePlayer()
-
         _state.update {
             it.copy(
                 currentTrack = track,
@@ -353,84 +423,19 @@ class OfflineAudioPlayer(
         }
 
         try {
-            val mp = MediaPlayer().apply {
-                setAudioAttributes(
-                    AudioAttributes.Builder()
-                        .setUsage(AudioAttributes.USAGE_MEDIA)
-                        .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                        .build(),
-                )
-                setDataSourceSafely(this, Uri.parse(track.uriString))
-                setOnPreparedListener { preparedPlayer ->
-                    isPrepared = true
-                    val dur = preparedPlayer.duration.toLong().coerceAtLeast(track.durationMs)
-                    preparedPlayer.start()
-                    val targetSpeed = _state.value.playbackSpeed
-                    if (hasAppliedCustomSpeed || abs(targetSpeed - 1.0f) >= 0.01f) {
-                        applyPlaybackSpeedInternal(preparedPlayer, targetSpeed)
-                    }
-                    attachEqualizer(preparedPlayer.audioSessionId)
-                    _state.update {
-                        it.copy(
-                            isBuffering = false,
-                            isPlaying = true,
-                            durationMs = dur,
-                            positionMs = 0L,
-                        )
-                    }
-                    startTicker()
-                    listener.onOfflineTrackStarted(track.copy(durationMs = dur))
-                    listener.onOfflinePlaybackStateChanged(true)
-                }
-                setOnCompletionListener { handleTrackCompletion() }
-                setOnErrorListener { _, _, _ ->
-                    isPrepared = false
-                    stopTicker()
-                    releaseEqualizer()
-                    val msg = context.getString(R.string.offline_playback_error, track.title)
-                    _state.update { it.copy(isBuffering = false, isPlaying = false, errorMessage = msg) }
-                    listener.onOfflinePlaybackStateChanged(false)
-                    listener.onOfflineError(msg)
-                    true
-                }
-                prepareAsync()
-            }
-            mediaPlayer = mp
-        } catch (_: Exception) {
-            isPrepared = false
-            releasePlayer()
+            val player = ensurePlayer()
+            val mediaItem = MediaItem.fromUri(Uri.parse(track.uriString))
+            player.setMediaItem(mediaItem)
+            player.playbackParameters = PlaybackParameters(_state.value.playbackSpeed)
+            player.prepare()
+            player.playWhenReady = true
+            listener.onOfflineTrackStarted(track)
+        } catch (e: Exception) {
+            Log.w("OfflineAudioPlayer", "Failed to start track uri=${track.uriString}: ${e.message}")
             val msg = context.getString(R.string.offline_playback_error, track.title)
             _state.update { it.copy(isBuffering = false, isPlaying = false, errorMessage = msg) }
             listener.onOfflinePlaybackStateChanged(false)
             listener.onOfflineError(msg)
-        }
-    }
-
-    private fun setDataSourceSafely(player: MediaPlayer, uri: Uri) {
-        when (uri.scheme?.lowercase()) {
-            "file" -> {
-                val path = uri.path ?: throw IllegalArgumentException("Missing file path")
-                val file = File(path)
-                if (!file.exists() || file.length() <= 0L) {
-                    throw IllegalStateException("Audio file missing or empty")
-                }
-                FileInputStream(file).use { fis ->
-                    player.setDataSource(fis.fd)
-                }
-            }
-            "content" -> {
-                val pfd = try {
-                    context.contentResolver.openFileDescriptor(uri, "r")
-                } catch (_: Exception) {
-                    null
-                }
-                if (pfd != null) {
-                    pfd.use { player.setDataSource(it.fileDescriptor) }
-                } else {
-                    player.setDataSource(context, uri)
-                }
-            }
-            else -> player.setDataSource(context, uri)
         }
     }
 
@@ -475,17 +480,6 @@ class OfflineAudioPlayer(
         }
     }
 
-    private fun applyPlaybackSpeedInternal(player: MediaPlayer, speed: Float) {
-        try {
-            val params: PlaybackParams = player.playbackParams ?: PlaybackParams()
-            params.speed = speed
-            player.playbackParams = params
-            hasAppliedCustomSpeed = abs(speed - 1.0f) >= 0.01f
-        } catch (_: Exception) {
-            // Gracefully ignore on unsupported audio codecs
-        }
-    }
-
     private fun handleTrackCompletion() {
         val s = _state.value
         when (s.repeatMode) {
@@ -509,10 +503,11 @@ class OfflineAudioPlayer(
         stopTicker()
         tickerJob = scope.launch {
             while (isActive) {
-                val player = mediaPlayer
-                if (player != null && isPrepared && player.isPlaying) {
-                    val pos = player.currentPosition.toLong().coerceAtLeast(0L)
-                    val dur = player.duration.toLong().coerceAtLeast(0L)
+                val player = exoPlayer
+                if (player != null && player.isPlaying) {
+                    val pos = player.currentPosition.coerceAtLeast(0L)
+                    val dur = player.duration.takeIf { it > 0 && it != C.TIME_UNSET }
+                        ?: _state.value.durationMs
                     _state.update { it.copy(positionMs = pos, durationMs = dur) }
                     listener.onOfflinePositionChanged(pos, dur)
                 }
@@ -533,24 +528,5 @@ class OfflineAudioPlayer(
             // Ignore
         }
         equalizer = null
-    }
-
-    private fun releasePlayer() {
-        isPrepared = false
-        releaseEqualizer()
-        val player = mediaPlayer
-        mediaPlayer = null
-        if (player != null) {
-            try {
-                if (player.isPlaying) player.stop()
-            } catch (_: Exception) {
-                // Ignore stop race
-            }
-            try {
-                player.release()
-            } catch (_: Exception) {
-                // Ignore release race
-            }
-        }
     }
 }

@@ -134,10 +134,15 @@ object WebViewConfigurator {
             webView.reload()
         }
 
-        // File downloads routed through Android DownloadManager
+        // File downloads routed through Android DownloadManager (and WebBridge for blob:/data:)
         webView.setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             if (url.isNullOrBlank()) {
                 callbacks.onDownloadEvent(R.string.download_failed, null, false)
+                return@setDownloadListener
+            }
+            val parsedName = extractFileNameFromDisposition(contentDisposition)
+            if (url.startsWith("blob:", ignoreCase = true) || url.startsWith("data:", ignoreCase = true)) {
+                WebBridge.handleBrowserDownloadUrl(webView, url, parsedName)
                 return@setDownloadListener
             }
             val parsed = Uri.parse(url)
@@ -151,7 +156,8 @@ object WebViewConfigurator {
                 userAgent = userAgent,
                 contentDisposition = contentDisposition,
                 mimeType = mimeType,
-                suggestedName = null,
+                suggestedName = parsedName,
+                forceAudio = (tab == AppTab.MUSIC),
                 callbacks = callbacks,
             )
         }
@@ -177,17 +183,19 @@ object WebViewConfigurator {
                     return true
                 }
 
-                // Allow explicit user-tapped audio file download links even on CDN domains
-                if (request.hasGesture() && tab == AppTab.MUSIC &&
-                    LocalMusicRepository.isAudioFileName(uri.lastPathSegment.orEmpty())
-                ) {
+                // Allow explicit user-tapped audio or download links even on CDN domains
+                val looksLikeDownload = LocalMusicRepository.isAudioFileName(uri.lastPathSegment.orEmpty()) ||
+                    Regex("(/download|/dl)([/?]|$)|[?&](download|dl|export|attachment)=", RegexOption.IGNORE_CASE)
+                        .containsMatchIn(uri.toString())
+                if (tab == AppTab.MUSIC && looksLikeDownload && (request.hasGesture() || !isAllowedHost(uri.host, tab))) {
                     enqueueDirectDownload(
                         context = context,
                         url = uri.toString(),
                         userAgent = view.settings.userAgentString,
                         contentDisposition = null,
                         mimeType = null,
-                        suggestedName = uri.lastPathSegment,
+                        suggestedName = uri.lastPathSegment?.takeIf { LocalMusicRepository.isAudioFileName(it) },
+                        forceAudio = true,
                         callbacks = callbacks,
                     )
                     return true
@@ -205,6 +213,15 @@ object WebViewConfigurator {
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
                 callbacks.onPageError(tab, isError = false, failedUrl = null)
+            }
+
+            override fun onPageCommitVisible(view: WebView, url: String?) {
+                super.onPageCommitVisible(view, url)
+                if (tab == AppTab.MUSIC) {
+                    WebBridge.injectMusicBridgeScript(view)
+                } else {
+                    WebBridge.injectMoviesBridgeScript(view)
+                }
             }
 
             override fun onPageFinished(view: WebView, url: String?) {
@@ -330,6 +347,7 @@ object WebViewConfigurator {
         contentDisposition: String?,
         mimeType: String?,
         suggestedName: String? = null,
+        forceAudio: Boolean = false,
         callbacks: TabWebCallbacks,
     ) {
         val parsed = Uri.parse(url)
@@ -337,7 +355,16 @@ object WebViewConfigurator {
             callbacks.onDownloadEvent(R.string.download_failed, null, false)
             return
         }
-        startDownload(context, parsed, userAgent, contentDisposition, mimeType, suggestedName, callbacks)
+        startDownload(
+            context = context,
+            uri = parsed,
+            userAgent = userAgent,
+            contentDisposition = contentDisposition,
+            mimeType = mimeType,
+            suggestedName = suggestedName,
+            forceAudio = forceAudio,
+            callbacks = callbacks,
+        )
     }
 
     private fun startDownload(
@@ -347,12 +374,17 @@ object WebViewConfigurator {
         contentDisposition: String?,
         mimeType: String?,
         suggestedName: String? = null,
+        forceAudio: Boolean = false,
         callbacks: TabWebCallbacks,
     ) {
         try {
+            val dispositionName = extractFileNameFromDisposition(contentDisposition)
             val guessed = suggestedName?.takeIf { it.isNotBlank() }
+                ?: dispositionName
                 ?: URLUtil.guessFileName(uri.toString(), contentDisposition, mimeType)
-            val isAudio = LocalMusicRepository.isAudioDownload(guessed, mimeType)
+            val lowerExt = guessed.substringAfterLast('.', "").lowercase(Locale.ROOT)
+            val isExplicitNonAudio = lowerExt in setOf("pdf", "zip", "rar", "jpg", "jpeg", "png", "gif", "webp", "txt", "json", "apk", "mp4", "mkv")
+            val isAudio = !isExplicitNonAudio && (forceAudio || LocalMusicRepository.isAudioDownload(guessed, mimeType))
             val fileName = if (isAudio) {
                 val ext = LocalMusicRepository.guessAudioExtension(guessed, mimeType)
                 LocalMusicRepository.sanitizeFileName(guessed, ext)
@@ -373,7 +405,10 @@ object WebViewConfigurator {
                 if (!resolvedMime.isNullOrBlank()) setMimeType(resolvedMime)
                 if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
                 val cookies = CookieManager.getInstance().getCookie(uri.toString())
+                    ?: CookieManager.getInstance().getCookie(AppTab.MUSIC.url)
                 if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
+                addRequestHeader("Referer", AppTab.MUSIC.url)
+                addRequestHeader("Origin", AppTab.MUSIC.url.trimEnd('/'))
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 if (isAudio) {
                     setDestinationInExternalFilesDir(context, Environment.DIRECTORY_MUSIC, fileName)
@@ -396,5 +431,22 @@ object WebViewConfigurator {
         } catch (_: Exception) {
             callbacks.onDownloadEvent(R.string.download_failed, null, false)
         }
+    }
+
+    private fun extractFileNameFromDisposition(contentDisposition: String?): String? {
+        if (contentDisposition.isNullOrBlank()) return null
+        val utf8Match = Regex("filename\\*\\s*=\\s*UTF-8''([^;\\r\\n]+)", RegexOption.IGNORE_CASE)
+            .find(contentDisposition)
+        if (utf8Match != null) {
+            val decoded = try {
+                java.net.URLDecoder.decode(utf8Match.groupValues[1].trim().trim('"'), "UTF-8")
+            } catch (_: Exception) {
+                utf8Match.groupValues[1].trim().trim('"')
+            }
+            if (decoded.isNotBlank()) return decoded
+        }
+        val plainMatch = Regex("filename\\s*=\\s*\"?([^\";\\r\\n]+)\"?", RegexOption.IGNORE_CASE)
+            .find(contentDisposition)
+        return plainMatch?.groupValues?.get(1)?.trim()?.takeIf { it.isNotBlank() }
     }
 }

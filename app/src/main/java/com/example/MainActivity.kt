@@ -84,11 +84,21 @@ class MainActivity : ComponentActivity(),
     private var isServiceBound = false
     private var serviceStateJob: Job? = null
     private var notificationPermissionRequested = false
+    private var storagePermissionRequested = false
 
     private val notificationPermissionLauncher =
         registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
             if (!granted) {
                 showMessage(getString(R.string.notification_permission_denied))
+            }
+        }
+
+    // Legacy public-storage write permission for Android 7–9 (API 24–28).
+    // On Android 10+ (API 29+), MediaStore writes to Music/StreamHub with zero permissions.
+    private val storagePermissionLauncher =
+        registerForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+            if (!granted) {
+                showMessage(getString(R.string.storage_permission_denied))
             }
         }
 
@@ -150,6 +160,8 @@ class MainActivity : ComponentActivity(),
         val fileName: String,
         val mimeType: String?,
         val isAudio: Boolean,
+        val sourceUrl: String = "",
+        val userAgent: String = "",
     )
 
     private val activeBlobDownloads = ConcurrentHashMap<String, ActiveBlobDownload>()
@@ -165,6 +177,7 @@ class MainActivity : ComponentActivity(),
             lifecycleScope.launch(Dispatchers.IO) {
                 var savedName: String? = null
                 var failedName: String? = null
+                var shouldFallback = false
 
                 if (completedId > 0L) {
                     val dm = getSystemService(Context.DOWNLOAD_SERVICE) as? DownloadManager
@@ -172,23 +185,48 @@ class MainActivity : ComponentActivity(),
                     cursor?.use { c ->
                         if (c.moveToFirst()) {
                             val statusIdx = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                            val localUriIdx = c.getColumnIndex(DownloadManager.COLUMN_LOCAL_URI)
                             val status = if (statusIdx >= 0) c.getInt(statusIdx) else -1
+                            val localUriStr = if (localUriIdx >= 0) c.getString(localUriIdx) else null
                             if (status == DownloadManager.STATUS_SUCCESSFUL) {
-                                downloadQueueManager.markDownloadManagerCompleted(completedId, success = true)
                                 if (pending?.isAudio == true) {
-                                    val musicDir = getExternalFilesDir(Environment.DIRECTORY_MUSIC)
-                                    val localFile = musicDir?.let { File(it, pending.fileName) }
-                                    if (localFile != null && localFile.exists()) {
+                                    val localFile = resolveDownloadedFile(localUriStr, pending.fileName)
+                                    if (localFile != null && localFile.exists() && localFile.length() > 0L &&
+                                        !LocalMusicRepository.looksLikeTextErrorPage(localFile)
+                                    ) {
+                                        downloadQueueManager.markDownloadManagerCompleted(completedId, success = true)
                                         repository.mirrorFileToPublicStorage(localFile, pending.mimeType)
-                                        savedName = pending.fileName
+                                        savedName = localFile.name
+                                    } else {
+                                        shouldFallback = pending.sourceUrl.startsWith("https://")
+                                        if (!shouldFallback) {
+                                            downloadQueueManager.markDownloadManagerCompleted(completedId, success = false)
+                                            failedName = pending.fileName
+                                        }
                                     }
+                                } else {
+                                    downloadQueueManager.markDownloadManagerCompleted(completedId, success = true)
                                 }
                             } else if (status == DownloadManager.STATUS_FAILED) {
-                                downloadQueueManager.markDownloadManagerCompleted(completedId, success = false)
-                                failedName = pending?.fileName ?: "song"
+                                shouldFallback = pending?.isAudio == true && pending.sourceUrl.startsWith("https://")
+                                if (!shouldFallback) {
+                                    downloadQueueManager.markDownloadManagerCompleted(completedId, success = false)
+                                    failedName = pending?.fileName ?: "song"
+                                }
                             }
                         }
                     }
+                }
+
+                if (shouldFallback && pending != null) {
+                    downloadQueueManager.removeItem("dm_$completedId")
+                    downloadHttpsAudioFallback(
+                        url = pending.sourceUrl,
+                        suggestedFileName = pending.fileName,
+                        mimeType = pending.mimeType,
+                        userAgent = pending.userAgent,
+                    )
+                    return@launch
                 }
 
                 val added = repository.scanDownloadedMusic()
@@ -252,6 +290,7 @@ class MainActivity : ComponentActivity(),
             mimeType: String,
             totalLength: Long,
         ) {
+            ensureLegacyStorageWritePermission()
             try {
                 val safeName = fileName.ifBlank { "song.mp3" }
                 val tempFile = File(cacheDir, "dl_${System.currentTimeMillis()}_${downloadId.hashCode()}.tmp")
@@ -341,6 +380,7 @@ class MainActivity : ComponentActivity(),
                 contentDisposition = null,
                 mimeType = mimeType.ifBlank { null },
                 suggestedName = fileName.ifBlank { null },
+                forceAudio = true,
                 callbacks = this@MainActivity,
             )
         }
@@ -416,7 +456,10 @@ class MainActivity : ComponentActivity(),
                     onSetSleepTimer = ::startSleepTimer,
                     onCancelSleepTimer = ::cancelSleepTimer,
                     onToggleFavoriteWebTrack = ::toggleFavoriteWebTrack,
-                    onDownloadCurrentSong = { WebBridge.requestDownloadCurrentSong(musicWebView) },
+                    onDownloadCurrentSong = {
+                        ensureLegacyStorageWritePermission()
+                        WebBridge.requestDownloadCurrentSong(musicWebView)
+                    },
                     onImportAudio = ::launchAudioImporter,
                     onScanDownloads = ::scanDownloadsManually,
                     onCancelDownload = ::cancelDownloadItem,
@@ -873,8 +916,116 @@ class MainActivity : ComponentActivity(),
             contentDisposition = null,
             mimeType = item.mimeType,
             suggestedName = item.fileName,
+            forceAudio = item.isAudio,
             callbacks = this,
         )
+    }
+
+    private fun resolveDownloadedFile(localUriStr: String?, fallbackName: String): File? {
+        if (!localUriStr.isNullOrBlank()) {
+            val parsed = android.net.Uri.parse(localUriStr)
+            if ("file".equals(parsed.scheme, ignoreCase = true)) {
+                val path = parsed.path
+                if (!path.isNullOrBlank()) {
+                    val f = File(path)
+                    if (f.exists()) return f
+                }
+            }
+        }
+        val musicDir = getExternalFilesDir(Environment.DIRECTORY_MUSIC)
+        return musicDir?.let { File(it, fallbackName) }?.takeIf { it.exists() }
+    }
+
+    private suspend fun downloadHttpsAudioFallback(
+        url: String,
+        suggestedFileName: String,
+        mimeType: String?,
+        userAgent: String,
+    ) {
+        val queueId = "fb_${System.currentTimeMillis()}"
+        var tempFile: File? = null
+        var conn: javax.net.ssl.HttpsURLConnection? = null
+        try {
+            var currentUrl = url
+            var redirects = 0
+            while (redirects < 5) {
+                if (!currentUrl.startsWith("https://", ignoreCase = true)) {
+                    throw IllegalStateException("Non-HTTPS redirect blocked")
+                }
+                conn?.disconnect()
+                conn = (java.net.URL(currentUrl).openConnection() as javax.net.ssl.HttpsURLConnection).apply {
+                    connectTimeout = 15000
+                    readTimeout = 30000
+                    instanceFollowRedirects = false
+                    if (userAgent.isNotBlank()) setRequestProperty("User-Agent", userAgent)
+                    val cookies = CookieManager.getInstance().getCookie(currentUrl)
+                        ?: CookieManager.getInstance().getCookie(AppTab.MUSIC.url)
+                    if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
+                    setRequestProperty("Referer", AppTab.MUSIC.url)
+                    setRequestProperty("Origin", AppTab.MUSIC.url.trimEnd('/'))
+                }
+                val code = conn.responseCode
+                if (code in 300..399) {
+                    val loc = conn.getHeaderField("Location") ?: break
+                    currentUrl = java.net.URL(java.net.URL(currentUrl), loc).toString()
+                    redirects++
+                    continue
+                }
+                if (code !in 200..299) {
+                    throw IllegalStateException("HTTP $code")
+                }
+                break
+            }
+
+            val activeConn = conn ?: throw IllegalStateException("No connection")
+            val contentLength = activeConn.contentLengthLong.coerceAtLeast(0L)
+            val resolvedMime = activeConn.contentType?.substringBefore(';')?.trim()?.ifBlank { null }
+                ?: mimeType
+            downloadQueueManager.registerBlobItem(
+                id = queueId,
+                fileName = suggestedFileName,
+                mimeType = resolvedMime,
+                totalBytes = contentLength,
+            )
+
+            tempFile = File(cacheDir, "fb_${System.currentTimeMillis()}.tmp")
+            val buffer = ByteArray(16 * 1024)
+            activeConn.inputStream.use { input ->
+                FileOutputStream(tempFile).use { output ->
+                    while (true) {
+                        val read = input.read(buffer)
+                        if (read <= 0) break
+                        output.write(buffer, 0, read)
+                        downloadQueueManager.updateBlobProgress(queueId, read.toLong())
+                    }
+                    output.flush()
+                }
+            }
+
+            downloadQueueManager.markSaving(queueId)
+            val snapshot = uiState.value
+            val savedTrack = repository.saveTempAudioToStorage(
+                tempFile = tempFile,
+                requestedFileName = suggestedFileName,
+                mimeType = resolvedMime,
+                titleHint = snapshot.currentTrackTitle,
+                artistHint = snapshot.currentTrackArtist,
+                albumHint = snapshot.currentTrackAlbum,
+            )
+            if (savedTrack != null) {
+                downloadQueueManager.markCompleted(queueId, savedTrack.title)
+                showMessage(getString(R.string.download_saved_storage, savedTrack.title))
+            } else {
+                downloadQueueManager.markFailed(queueId, "invalid_audio")
+                showMessage(getString(R.string.download_failed_named, suggestedFileName))
+            }
+        } catch (_: Exception) {
+            tempFile?.delete()
+            downloadQueueManager.markFailed(queueId, "network_error")
+            showMessage(getString(R.string.download_failed_named, suggestedFileName))
+        } finally {
+            conn?.disconnect()
+        }
     }
 
     private fun toggleFavoriteWebTrack() {
@@ -1082,7 +1233,9 @@ class MainActivity : ComponentActivity(),
         isAudio: Boolean,
         sourceUrl: String,
     ) {
-        pendingDmDownloads[downloadId] = PendingDmDownload(fileName, mimeType, isAudio)
+        if (isAudio) ensureLegacyStorageWritePermission()
+        val ua = if (::musicWebView.isInitialized) musicWebView.settings.userAgentString else ""
+        pendingDmDownloads[downloadId] = PendingDmDownload(fileName, mimeType, isAudio, sourceUrl, ua)
         downloadQueueManager.registerDownloadManagerItem(
             downloadId = downloadId,
             fileName = fileName,
@@ -1189,6 +1342,22 @@ class MainActivity : ComponentActivity(),
             if (!granted) {
                 notificationPermissionRequested = true
                 notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+    }
+
+    private fun ensureLegacyStorageWritePermission() {
+        if (Build.VERSION.SDK_INT <= Build.VERSION_CODES.P && !storagePermissionRequested) {
+            runOnUiThread {
+                if (storagePermissionRequested) return@runOnUiThread
+                val granted = ContextCompat.checkSelfPermission(
+                    this,
+                    Manifest.permission.WRITE_EXTERNAL_STORAGE,
+                ) == PackageManager.PERMISSION_GRANTED
+                if (!granted) {
+                    storagePermissionRequested = true
+                    storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+                }
             }
         }
     }

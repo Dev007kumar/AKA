@@ -161,6 +161,15 @@ class WebBridge(
             evaluate(webView, "window.__streamhub && window.__streamhub.downloadCurrentSong();")
         }
 
+        fun handleBrowserDownloadUrl(webView: WebView?, url: String, suggestedName: String?) {
+            val escapedUrl = org.json.JSONObject.quote(url)
+            val escapedName = org.json.JSONObject.quote(suggestedName.orEmpty())
+            evaluate(
+                webView,
+                "window.__streamhub && window.__streamhub.handleExternalDownload($escapedUrl, $escapedName);",
+            )
+        }
+
         fun injectMusicBridgeScript(webView: WebView?) {
             evaluate(webView, MUSIC_OBSERVER_JS)
         }
@@ -213,18 +222,24 @@ class WebBridge(
                 // Track created Blob objects so even immediately-revoked blob: URLs can be saved
                 try {
                     var origCreateObjectURL = URL.createObjectURL.bind(URL);
+                    var origRevokeObjectURL = URL.revokeObjectURL.bind(URL);
                     URL.createObjectURL = function(obj) {
                         var url = origCreateObjectURL(obj);
                         try {
                             if (obj && typeof obj.size === "number" && obj.size > 0 && typeof obj.arrayBuffer === "function") {
                                 blobRegistry.set(url, obj);
-                                if (blobRegistry.size > 12) {
+                                if (blobRegistry.size > 24) {
                                     var firstKey = blobRegistry.keys().next().value;
                                     blobRegistry.delete(firstKey);
                                 }
                             }
                         } catch (e) {}
                         return url;
+                    };
+                    URL.revokeObjectURL = function(url) {
+                        setTimeout(function() {
+                            try { origRevokeObjectURL(url); } catch (e) {}
+                        }, 15000);
                     };
                 } catch (e) {}
 
@@ -312,7 +327,12 @@ class WebBridge(
                     }
                 }
 
-                function handleDownloadHref(href, downloadAttr) {
+                function isLikelyDownloadUrl(url) {
+                    if (!url) return false;
+                    return /\/download\b|\/dl\b|[?&](download|dl|export|attachment)=/i.test(String(url));
+                }
+
+                function handleDownloadHref(href, downloadAttr, hasDownloadAttr) {
                     if (!href) return false;
                     var url = String(href).trim();
                     if (url.indexOf("blob:") === 0) {
@@ -331,14 +351,19 @@ class WebBridge(
                             });
                         return true;
                     }
-                    if (url.indexOf("data:audio") === 0 || (url.indexOf("data:") === 0 && isLikelyAudioName(downloadAttr))) {
+                    if (url.indexOf("data:audio") === 0 || (url.indexOf("data:") === 0 && (hasDownloadAttr || isLikelyAudioName(downloadAttr)))) {
                         handleDataUrlDownload(url, downloadAttr);
                         return true;
                     }
-                    if (url.indexOf("https://") === 0 && (downloadAttr || isLikelyAudioName(url))) {
+                    if (url.indexOf("https://") === 0 && (hasDownloadAttr || isLikelyAudioName(url) || isLikelyDownloadUrl(url))) {
                         if (window.AndroidMediaBridge) {
                             try {
-                                window.AndroidMediaBridge.onDirectDownload(url, buildSuggestedFileName(downloadAttr || url.split("/").pop().split("?")[0], ""), "");
+                                var fallbackPart = "";
+                                try {
+                                    var lastSeg = url.split("/").pop().split("?")[0];
+                                    if (isLikelyAudioName(lastSeg)) fallbackPart = decodeURIComponent(lastSeg);
+                                } catch (err) {}
+                                window.AndroidMediaBridge.onDirectDownload(url, buildSuggestedFileName(downloadAttr || fallbackPart, ""), "");
                                 return true;
                             } catch (e) {}
                         }
@@ -346,16 +371,49 @@ class WebBridge(
                     return false;
                 }
 
-                // Intercept programmatic <a download> clicks used by SPAs
+                // Intercept programmatic <a download> clicks used by SPAs (even detached or empty download="")
                 try {
                     var origAnchorClick = HTMLAnchorElement.prototype.click;
                     HTMLAnchorElement.prototype.click = function() {
                         var dlAttr = this.getAttribute("download");
+                        var hasDl = dlAttr !== null;
                         var href = this.href || this.getAttribute("href") || "";
-                        if ((dlAttr !== null || href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0) && handleDownloadHref(href, dlAttr || "")) {
+                        if ((hasDl || href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0 || isLikelyDownloadUrl(href)) && handleDownloadHref(href, dlAttr || "", hasDl)) {
                             return;
                         }
                         return origAnchorClick.apply(this, arguments);
+                    };
+                } catch (e) {}
+
+                // Intercept synthetic MouseEvent('click') dispatched onto detached <a download> elements
+                try {
+                    var origDispatchEvent = EventTarget.prototype.dispatchEvent;
+                    EventTarget.prototype.dispatchEvent = function(ev) {
+                        try {
+                            if (this && this.tagName === "A" && ev && ev.type === "click") {
+                                var dlAttr = this.getAttribute("download");
+                                var hasDl = dlAttr !== null;
+                                var href = this.href || this.getAttribute("href") || "";
+                                if ((hasDl || href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0) && handleDownloadHref(href, dlAttr || "", hasDl)) {
+                                    return false;
+                                }
+                            }
+                        } catch (e) {}
+                        return origDispatchEvent.apply(this, arguments);
+                    };
+                } catch (e) {}
+
+                // Intercept window.open(...) calls used by sites to trigger file downloads
+                try {
+                    var origWindowOpen = window.open;
+                    window.open = function(url) {
+                        var href = url ? String(url).trim() : "";
+                        if (href && (href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0 || isLikelyAudioName(href) || isLikelyDownloadUrl(href))) {
+                            if (handleDownloadHref(href, "", true)) {
+                                return null;
+                            }
+                        }
+                        return origWindowOpen ? origWindowOpen.apply(this, arguments) : null;
                     };
                 } catch (e) {}
 
@@ -367,8 +425,9 @@ class WebBridge(
                     }
                     if (!el) return;
                     var dlAttr = el.getAttribute("download");
+                    var hasDl = dlAttr !== null;
                     var href = el.href || el.getAttribute("href") || "";
-                    if ((dlAttr !== null || href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0) && handleDownloadHref(href, dlAttr || "")) {
+                    if ((hasDl || href.indexOf("blob:") === 0 || href.indexOf("data:audio") === 0 || isLikelyDownloadUrl(href)) && handleDownloadHref(href, dlAttr || "", hasDl)) {
                         ev.preventDefault();
                         ev.stopPropagation();
                     }
@@ -701,11 +760,14 @@ class WebBridge(
                             return;
                         }
                         var fileName = buildSuggestedFileName("", "");
-                        if (!handleDownloadHref(src, fileName)) {
+                        if (!handleDownloadHref(src, fileName, true)) {
                             if (window.AndroidMediaBridge) {
                                 try { window.AndroidMediaBridge.onDirectDownload(src, fileName, ""); } catch (e) {}
                             }
                         }
+                    },
+                    handleExternalDownload: function(url, suggestedName) {
+                        return handleDownloadHref(url, suggestedName || "", true);
                     },
                     syncNow: function() {
                         scanMedia();
