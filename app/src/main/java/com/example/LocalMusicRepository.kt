@@ -42,6 +42,7 @@ class LocalMusicRepository(private val context: Context) {
 
     private val libraryFile = File(context.filesDir, "streamhub_library.json")
     private val artworkDir = File(context.filesDir, "album_art").apply { mkdirs() }
+    private val libraryLock = Any()
 
     private val _tracks = MutableStateFlow<List<LocalTrack>>(emptyList())
     val tracks: StateFlow<List<LocalTrack>> = _tracks.asStateFlow()
@@ -128,9 +129,11 @@ class LocalMusicRepository(private val context: Context) {
             album = extracted.album.ifBlank { albumHint.trim() },
         )
 
-        val current = _tracks.value.filterNot { it.uriString == finalTrack.uriString }
-        _tracks.value = listOf(finalTrack) + current
-        saveToDisk()
+        synchronized(libraryLock) {
+            val current = _tracks.value.filterNot { it.uriString == finalTrack.uriString }
+            _tracks.value = listOf(finalTrack) + current
+            saveToDiskLocked()
+        }
         finalTrack
     }
 
@@ -219,10 +222,6 @@ class LocalMusicRepository(private val context: Context) {
         val musicDir = context.getExternalFilesDir(Environment.DIRECTORY_MUSIC) ?: return@withContext 0
         if (!musicDir.exists()) return@withContext 0
 
-        val currentList = _tracks.value.toMutableList()
-        val knownUris = currentList.map { it.uriString }.toMutableSet()
-        var addedCount = 0
-
         val files = musicDir.listFiles()
             ?.filter {
                 it.isFile && isAudioFileName(it.name) && it.length() > 0L &&
@@ -231,36 +230,42 @@ class LocalMusicRepository(private val context: Context) {
             ?.sortedByDescending { it.lastModified() }
             .orEmpty()
 
-        for (file in files) {
-            val uriString = Uri.fromFile(file).toString()
-            if (uriString in knownUris) continue
-            val track = extractTrackFromUri(
-                uri = Uri.fromFile(file),
-                fallbackTitle = file.nameWithoutExtension,
-                isDownloaded = true,
-            )
-            currentList.add(0, track)
-            knownUris.add(uriString)
-            addedCount++
-        }
+        synchronized(libraryLock) {
+            val currentList = _tracks.value.toMutableList()
+            val knownUris = currentList.map { it.uriString }.toMutableSet()
+            var addedCount = 0
 
-        // Prune downloaded file entries whose underlying files were deleted or are invalid error payloads
-        val pruned = currentList.filter { track ->
-            if (track.isDownloaded && track.uriString.startsWith("file://")) {
-                val path = Uri.parse(track.uriString).path
-                val file = path?.let { File(it) }
-                file != null && file.exists() && file.length() > 0L &&
-                    !looksLikeTextErrorPage(file) && hasPlayableAudioTrack(file)
-            } else {
-                true
+            for (file in files) {
+                val uriString = Uri.fromFile(file).toString()
+                if (uriString in knownUris) continue
+                val track = extractTrackFromUri(
+                    uri = Uri.fromFile(file),
+                    fallbackTitle = file.nameWithoutExtension,
+                    isDownloaded = true,
+                )
+                currentList.add(0, track)
+                knownUris.add(uriString)
+                addedCount++
             }
-        }
 
-        if (addedCount > 0 || pruned.size != _tracks.value.size) {
-            _tracks.value = pruned
-            saveToDisk()
+            // Prune downloaded file entries whose underlying files were deleted or are invalid error payloads
+            val pruned = currentList.filter { track ->
+                if (track.isDownloaded && track.uriString.startsWith("file://")) {
+                    val path = Uri.parse(track.uriString).path
+                    val file = path?.let { File(it) }
+                    file != null && file.exists() && file.length() > 0L &&
+                        !looksLikeTextErrorPage(file) && hasPlayableAudioTrack(file)
+                } else {
+                    true
+                }
+            }
+
+            if (addedCount > 0 || pruned.size != _tracks.value.size) {
+                _tracks.value = pruned
+                saveToDiskLocked()
+            }
+            addedCount
         }
-        addedCount
     }
 
     /**
@@ -327,11 +332,13 @@ class LocalMusicRepository(private val context: Context) {
             }
         }
 
-        _tracks.value = _tracks.value.filterNot { it.id == trackId }
-        _playlists.value = _playlists.value.map { pl ->
-            pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
+        synchronized(libraryLock) {
+            _tracks.value = _tracks.value.filterNot { it.id == trackId }
+            _playlists.value = _playlists.value.map { pl ->
+                pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
+            }
+            saveToDiskLocked()
         }
-        saveToDisk()
     }
 
     /**
@@ -349,52 +356,186 @@ class LocalMusicRepository(private val context: Context) {
         if (cleanTitle.isBlank()) return@withContext null
 
         val cleanArtist = artist.trim().ifBlank { "StreamHub Music" }
-        val existing = _tracks.value.firstOrNull {
-            it.isWebBookmark &&
-                it.title.equals(cleanTitle, ignoreCase = true) &&
-                it.artist.equals(cleanArtist, ignoreCase = true)
-        }
+        synchronized(libraryLock) {
+            val existing = findMatchingWebBookmarkLocked(cleanTitle, cleanArtist)
+            val track = existing ?: LocalTrack(
+                id = "web_${UUID.randomUUID()}",
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = album.trim(),
+                uriString = url.ifBlank { AppTab.MUSIC.url },
+                isDownloaded = false,
+                isWebBookmark = true,
+            ).also { created ->
+                _tracks.value = listOf(created) + _tracks.value
+            }
 
-        val track = existing ?: LocalTrack(
-            id = "web_${UUID.randomUUID()}",
-            title = cleanTitle,
-            artist = cleanArtist,
-            album = album.trim(),
-            uriString = url.ifBlank { AppTab.MUSIC.url },
-            isDownloaded = false,
-            isWebBookmark = true,
-        ).also { created ->
-            _tracks.value = listOf(created) + _tracks.value
+            _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
+                val isTarget = pl.id == playlistId || (playlistId == FAVORITES_ID && pl.isFavorites)
+                if (isTarget && track.id !in pl.trackIds) {
+                    pl.copy(trackIds = listOf(track.id) + pl.trackIds)
+                } else {
+                    pl
+                }
+            }
+            saveToDiskLocked()
+            track
         }
+    }
 
-        _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
-            if (pl.id == playlistId && track.id !in pl.trackIds) {
-                pl.copy(trackIds = listOf(track.id) + pl.trackIds)
+    suspend fun toggleWebTrackFavorite(
+        title: String,
+        artist: String,
+        album: String,
+        url: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return@withContext false
+        val cleanArtist = artist.trim().ifBlank { "StreamHub Music" }
+        synchronized(libraryLock) {
+            val existing = findMatchingWebBookmarkLocked(cleanTitle, cleanArtist)
+            val favPlaylist = ensureFavoritesExists(_playlists.value).firstOrNull { it.isFavorites }
+            if (existing != null && favPlaylist != null && existing.id in favPlaylist.trackIds) {
+                _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
+                    if (pl.isFavorites) pl.copy(trackIds = pl.trackIds.filterNot { it == existing.id }) else pl
+                }
+                saveToDiskLocked()
+                false
             } else {
-                pl
+                val track = existing ?: LocalTrack(
+                    id = "web_${UUID.randomUUID()}",
+                    title = cleanTitle,
+                    artist = cleanArtist,
+                    album = album.trim(),
+                    uriString = url.ifBlank { AppTab.MUSIC.url },
+                    isDownloaded = false,
+                    isWebBookmark = true,
+                ).also { created ->
+                    _tracks.value = listOf(created) + _tracks.value
+                }
+                _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
+                    if (pl.isFavorites && track.id !in pl.trackIds) {
+                        pl.copy(trackIds = listOf(track.id) + pl.trackIds)
+                    } else {
+                        pl
+                    }
+                }
+                saveToDiskLocked()
+                true
             }
         }
-        saveToDisk()
-        track
+    }
+
+    suspend fun removeWebTrackFromFavorites(
+        title: String,
+        artist: String,
+    ): Boolean = withContext(Dispatchers.IO) {
+        val cleanTitle = title.trim()
+        if (cleanTitle.isBlank()) return@withContext false
+        val cleanArtist = artist.trim().ifBlank { "StreamHub Music" }
+        synchronized(libraryLock) {
+            val existing = findMatchingWebBookmarkLocked(cleanTitle, cleanArtist) ?: return@synchronized false
+            var removed = false
+            _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
+                if (pl.isFavorites && existing.id in pl.trackIds) {
+                    removed = true
+                    pl.copy(trackIds = pl.trackIds.filterNot { it == existing.id })
+                } else {
+                    pl
+                }
+            }
+            if (removed) saveToDiskLocked()
+            removed
+        }
+    }
+
+    /**
+     * Adds a web song into an existing playlist matching [playlistName] (or creates the playlist
+     * automatically if it doesn't exist yet), mapping "Favorite Songs"/"Favorites" to the pinned
+     * built-in Favorites playlist.
+     */
+    suspend fun addWebTrackToNamedPlaylist(
+        playlistName: String,
+        title: String,
+        artist: String,
+        album: String,
+        url: String,
+    ): Pair<Playlist, LocalTrack>? = withContext(Dispatchers.IO) {
+        val cleanPlaylistName = playlistName.trim().take(80)
+        val cleanTitle = title.trim()
+        if (cleanPlaylistName.isBlank() || cleanTitle.isBlank()) return@withContext null
+
+        val cleanArtist = artist.trim().ifBlank { "StreamHub Music" }
+        val lowerName = cleanPlaylistName.lowercase(Locale.ROOT)
+        val isFavAlias = lowerName == "favorites" ||
+            lowerName == "favourites" ||
+            lowerName == "favorite songs" ||
+            lowerName == "favourite songs" ||
+            lowerName == context.getString(R.string.playlist_favorites).lowercase(Locale.ROOT)
+
+        synchronized(libraryLock) {
+            val basePlaylists = ensureFavoritesExists(_playlists.value).toMutableList()
+            val targetIdx = if (isFavAlias) {
+                basePlaylists.indexOfFirst { it.isFavorites }
+            } else {
+                basePlaylists.indexOfFirst { !it.isFavorites && it.name.equals(cleanPlaylistName, ignoreCase = true) }
+            }
+
+            val existingTrack = findMatchingWebBookmarkLocked(cleanTitle, cleanArtist)
+            val track = existingTrack ?: LocalTrack(
+                id = "web_${UUID.randomUUID()}",
+                title = cleanTitle,
+                artist = cleanArtist,
+                album = album.trim(),
+                uriString = url.ifBlank { AppTab.MUSIC.url },
+                isDownloaded = false,
+                isWebBookmark = true,
+            ).also { created ->
+                _tracks.value = listOf(created) + _tracks.value
+            }
+
+            val updatedPlaylist = if (targetIdx >= 0) {
+                val existingPl = basePlaylists[targetIdx]
+                val nextIds = if (track.id in existingPl.trackIds) {
+                    existingPl.trackIds
+                } else {
+                    listOf(track.id) + existingPl.trackIds
+                }
+                existingPl.copy(trackIds = nextIds).also { basePlaylists[targetIdx] = it }
+            } else {
+                Playlist(
+                    id = "pl_${UUID.randomUUID()}",
+                    name = cleanPlaylistName,
+                    trackIds = listOf(track.id),
+                    isFavorites = false,
+                ).also { basePlaylists.add(it) }
+            }
+
+            _playlists.value = basePlaylists
+            saveToDiskLocked()
+            updatedPlaylist to track
+        }
     }
 
     suspend fun toggleFavorite(trackId: String): Boolean = withContext(Dispatchers.IO) {
-        var nowFavorite = false
-        _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
-            if (pl.isFavorites) {
-                if (trackId in pl.trackIds) {
-                    nowFavorite = false
-                    pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
+        synchronized(libraryLock) {
+            var nowFavorite = false
+            _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
+                if (pl.isFavorites) {
+                    if (trackId in pl.trackIds) {
+                        nowFavorite = false
+                        pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
+                    } else {
+                        nowFavorite = true
+                        pl.copy(trackIds = listOf(trackId) + pl.trackIds)
+                    }
                 } else {
-                    nowFavorite = true
-                    pl.copy(trackIds = listOf(trackId) + pl.trackIds)
+                    pl
                 }
-            } else {
-                pl
             }
+            saveToDiskLocked()
+            nowFavorite
         }
-        saveToDisk()
-        nowFavorite
     }
 
     fun isFavorite(trackId: String): Boolean {
@@ -404,11 +545,33 @@ class LocalMusicRepository(private val context: Context) {
     fun isWebTrackFavorited(title: String, artist: String): Boolean {
         if (title.isBlank()) return false
         val favIds = _playlists.value.firstOrNull { it.isFavorites }?.trackIds?.toSet() ?: return false
+        val cleanTitle = title.trim()
+        val cleanArtist = artist.trim().ifBlank { "StreamHub Music" }
+        val isGenericArtist = cleanArtist.equals("StreamHub Music", ignoreCase = true) ||
+            cleanArtist.equals("Unknown Artist", ignoreCase = true)
         return _tracks.value.any {
             it.isWebBookmark &&
                 it.id in favIds &&
-                it.title.equals(title.trim(), ignoreCase = true) &&
-                it.artist.equals(artist.trim().ifBlank { "StreamHub Music" }, ignoreCase = true)
+                it.title.equals(cleanTitle, ignoreCase = true) &&
+                (isGenericArtist || it.artist.equals(cleanArtist, ignoreCase = true))
+        }
+    }
+
+    private fun findMatchingWebBookmarkLocked(cleanTitle: String, cleanArtist: String): LocalTrack? {
+        val exact = _tracks.value.firstOrNull {
+            it.isWebBookmark &&
+                it.title.equals(cleanTitle, ignoreCase = true) &&
+                it.artist.equals(cleanArtist, ignoreCase = true)
+        }
+        if (exact != null) return exact
+        val isGenericArtist = cleanArtist.equals("StreamHub Music", ignoreCase = true) ||
+            cleanArtist.equals("Unknown Artist", ignoreCase = true)
+        return if (isGenericArtist) {
+            _tracks.value.firstOrNull {
+                it.isWebBookmark && it.title.equals(cleanTitle, ignoreCase = true)
+            }
+        } else {
+            null
         }
     }
 
@@ -421,58 +584,72 @@ class LocalMusicRepository(private val context: Context) {
             trackIds = emptyList(),
             isFavorites = false,
         )
-        _playlists.value = ensureFavoritesExists(_playlists.value) + playlist
-        saveToDisk()
+        synchronized(libraryLock) {
+            _playlists.value = ensureFavoritesExists(_playlists.value) + playlist
+            saveToDiskLocked()
+        }
         playlist
     }
 
     suspend fun renamePlaylist(playlistId: String, newName: String) = withContext(Dispatchers.IO) {
         val trimmed = newName.trim()
         if (trimmed.isBlank()) return@withContext
-        _playlists.value = _playlists.value.map { pl ->
-            if (pl.id == playlistId && !pl.isFavorites) pl.copy(name = trimmed) else pl
+        synchronized(libraryLock) {
+            _playlists.value = _playlists.value.map { pl ->
+                if (pl.id == playlistId && !pl.isFavorites) pl.copy(name = trimmed) else pl
+            }
+            saveToDiskLocked()
         }
-        saveToDisk()
     }
 
     suspend fun deletePlaylist(playlistId: String) = withContext(Dispatchers.IO) {
-        _playlists.value = _playlists.value.filterNot { it.id == playlistId && !it.isFavorites }
-        saveToDisk()
+        synchronized(libraryLock) {
+            _playlists.value = _playlists.value.filterNot { it.id == playlistId && !it.isFavorites }
+            saveToDiskLocked()
+        }
     }
 
     suspend fun addTrackToPlaylist(playlistId: String, trackId: String) = withContext(Dispatchers.IO) {
-        _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
-            if (pl.id == playlistId && trackId !in pl.trackIds) {
-                pl.copy(trackIds = pl.trackIds + trackId)
-            } else {
-                pl
+        synchronized(libraryLock) {
+            _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
+                val isTarget = pl.id == playlistId || (playlistId == FAVORITES_ID && pl.isFavorites)
+                if (isTarget && trackId !in pl.trackIds) {
+                    pl.copy(trackIds = pl.trackIds + trackId)
+                } else {
+                    pl
+                }
             }
+            saveToDiskLocked()
         }
-        saveToDisk()
     }
 
     suspend fun addTracksToPlaylist(playlistId: String, trackIds: Collection<String>) = withContext(Dispatchers.IO) {
         if (trackIds.isEmpty()) return@withContext
-        _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
-            if (pl.id == playlistId) {
-                val merged = LinkedHashSet<String>(pl.trackIds).apply { addAll(trackIds) }
-                pl.copy(trackIds = merged.toList())
-            } else {
-                pl
+        synchronized(libraryLock) {
+            _playlists.value = ensureFavoritesExists(_playlists.value).map { pl ->
+                val isTarget = pl.id == playlistId || (playlistId == FAVORITES_ID && pl.isFavorites)
+                if (isTarget) {
+                    val merged = LinkedHashSet<String>(pl.trackIds).apply { addAll(trackIds) }
+                    pl.copy(trackIds = merged.toList())
+                } else {
+                    pl
+                }
             }
+            saveToDiskLocked()
         }
-        saveToDisk()
     }
 
     suspend fun removeTrackFromPlaylist(playlistId: String, trackId: String) = withContext(Dispatchers.IO) {
-        _playlists.value = _playlists.value.map { pl ->
-            if (pl.id == playlistId) {
-                pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
-            } else {
-                pl
+        synchronized(libraryLock) {
+            _playlists.value = _playlists.value.map { pl ->
+                if (pl.id == playlistId) {
+                    pl.copy(trackIds = pl.trackIds.filterNot { it == trackId })
+                } else {
+                    pl
+                }
             }
+            saveToDiskLocked()
         }
-        saveToDisk()
     }
 
     /**
@@ -739,8 +916,12 @@ class LocalMusicRepository(private val context: Context) {
     }
 
     private fun ensureFavoritesExists(list: List<Playlist>): List<Playlist> {
-        return if (list.any { it.isFavorites }) {
-            list
+        val normalized = list.map { pl ->
+            val safeId = if (pl.isFavorites && pl.id.isBlank()) FAVORITES_ID else pl.id
+            pl.copy(id = safeId, trackIds = pl.trackIds.distinct())
+        }
+        return if (normalized.any { it.isFavorites }) {
+            normalized
         } else {
             listOf(
                 Playlist(
@@ -749,7 +930,7 @@ class LocalMusicRepository(private val context: Context) {
                     trackIds = emptyList(),
                     isFavorites = true,
                 ),
-            ) + list
+            ) + normalized
         }
     }
 
@@ -789,12 +970,14 @@ class LocalMusicRepository(private val context: Context) {
                 for (j in 0 until idsArray.length()) {
                     idsArray.optString(j).takeIf { it.isNotBlank() }?.let { ids.add(it) }
                 }
+                val isFav = obj.optBoolean("isFavorites", false)
+                val rawId = obj.optString("id").trim()
                 playlistList.add(
                     Playlist(
-                        id = obj.optString("id"),
+                        id = if (rawId.isNotBlank()) rawId else if (isFav) FAVORITES_ID else "pl_${UUID.randomUUID()}",
                         name = obj.optString("name", "Playlist"),
-                        trackIds = ids,
-                        isFavorites = obj.optBoolean("isFavorites", false),
+                        trackIds = ids.distinct(),
+                        isFavorites = isFav,
                         createdAtMs = obj.optLong("createdAtMs", 0L),
                     ),
                 )
@@ -808,6 +991,12 @@ class LocalMusicRepository(private val context: Context) {
     }
 
     private fun saveToDisk() {
+        synchronized(libraryLock) {
+            saveToDiskLocked()
+        }
+    }
+
+    private fun saveToDiskLocked() {
         try {
             val root = JSONObject()
             val tracksArray = JSONArray()
@@ -838,14 +1027,19 @@ class LocalMusicRepository(private val context: Context) {
                         put("isFavorites", p.isFavorites)
                         put("createdAtMs", p.createdAtMs)
                         val idsArray = JSONArray()
-                        p.trackIds.forEach { idsArray.put(it) }
+                        p.trackIds.distinct().forEach { idsArray.put(it) }
                         put("trackIds", idsArray)
                     },
                 )
             }
             root.put("playlists", playlistsArray)
 
-            libraryFile.writeText(root.toString())
+            val tmpFile = File(libraryFile.parentFile, "${libraryFile.name}.tmp")
+            tmpFile.writeText(root.toString())
+            if (!tmpFile.renameTo(libraryFile)) {
+                libraryFile.writeText(root.toString())
+                tmpFile.delete()
+            }
         } catch (_: Exception) {
             // Keep running safely if disk write temporarily fails
         }

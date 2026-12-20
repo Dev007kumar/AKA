@@ -40,6 +40,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.automirrored.filled.QueueMusic
 import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.filled.Bedtime
@@ -117,6 +118,7 @@ data class MainUiState(
     val currentTrackArtist: String = "",
     val currentTrackAlbum: String = "",
     val isCurrentWebTrackFavorited: Boolean = false,
+    val webPlaylistPickerTrack: LocalTrack? = null,
     val hasMusicDrawer: Boolean = false,
     val isMusicDrawerOpen: Boolean = false,
     val sleepTimerRemainingSeconds: Int? = null,
@@ -140,6 +142,9 @@ fun StreamHubScreen(
     onSetSleepTimer: (Int) -> Unit,
     onCancelSleepTimer: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
+    onOpenWebTrackPlaylistPicker: () -> Unit,
+    onDismissWebTrackPlaylistPicker: () -> Unit,
+    onAddWebTrackToPlaylist: (String, LocalTrack) -> Unit,
     onDownloadCurrentSong: () -> Unit,
     onImportAudio: () -> Unit,
     onScanDownloads: () -> Unit,
@@ -287,6 +292,7 @@ fun StreamHubScreen(
                             onToggleMusicSidebar = onToggleMusicSidebar,
                             onOpenSleepTimer = { showSleepTimerDialog = true },
                             onToggleFavoriteWebTrack = onToggleFavoriteWebTrack,
+                            onAddWebTrackToPlaylist = onOpenWebTrackPlaylistPicker,
                             onDownloadCurrentSong = onDownloadCurrentSong,
                             onImportAudio = onImportAudio,
                             onScanDownloads = onScanDownloads,
@@ -500,6 +506,18 @@ fun StreamHubScreen(
         )
     }
 
+    uiState.webPlaylistPickerTrack?.let { target ->
+        AddToPlaylistDialog(
+            trackTitle = target.title,
+            playlists = uiState.playlists,
+            onSelectPlaylist = { playlist ->
+                onAddWebTrackToPlaylist(playlist.id, target)
+            },
+            onRequestCreatePlaylist = { showQuickCreatePlaylist = true },
+            onDismiss = onDismissWebTrackPlaylistPicker,
+        )
+    }
+
     if (showQuickCreatePlaylist) {
         PlaylistNameDialog(
             title = stringResource(R.string.playlist_create_title),
@@ -531,6 +549,7 @@ private fun StreamHubTopBar(
     onToggleMusicSidebar: () -> Unit,
     onOpenSleepTimer: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
+    onAddWebTrackToPlaylist: () -> Unit,
     onDownloadCurrentSong: () -> Unit,
     onImportAudio: () -> Unit,
     onScanDownloads: () -> Unit,
@@ -556,7 +575,8 @@ private fun StreamHubTopBar(
             BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
                 val isVeryCompact = maxWidth < 360.dp
                 val hideSubtitle = maxWidth < 400.dp
-                val collapseMusicSecondary = selectedTab == AppTab.MUSIC && isVeryCompact
+                val collapseMusicPlaylist = selectedTab == AppTab.MUSIC && maxWidth < 380.dp
+                val collapseMusicSecondary = selectedTab == AppTab.MUSIC && maxWidth < 460.dp
                 val showMusicDrawerButton = selectedTab == AppTab.MUSIC && hasMusicDrawer
 
                 Row(
@@ -660,6 +680,19 @@ private fun StreamHubTopBar(
                                 tint = if (isCurrentWebTrackFavorited) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                                 modifier = Modifier.size(22.dp),
                             )
+                        }
+                        if (!collapseMusicPlaylist) {
+                            IconButton(
+                                onClick = onAddWebTrackToPlaylist,
+                                modifier = Modifier.testTag("music_add_to_playlist_button"),
+                            ) {
+                                Icon(
+                                    imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                    contentDescription = stringResource(R.string.action_add_to_playlist),
+                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    modifier = Modifier.size(22.dp),
+                                )
+                            }
                         }
                     }
 
@@ -807,6 +840,21 @@ private fun StreamHubTopBar(
                                 expanded = overflowExpanded,
                                 onDismissRequest = { overflowExpanded = false },
                             ) {
+                                if (collapseMusicPlaylist) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.action_add_to_playlist)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.AutoMirrored.Filled.PlaylistAdd,
+                                                contentDescription = null,
+                                            )
+                                        },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onAddWebTrackToPlaylist()
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = {
                                         Text(

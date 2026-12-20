@@ -296,6 +296,86 @@ class MainActivity : ComponentActivity(),
             uiState.update { it.copy(isMusicDrawerOpen = isOpen) }
         }
 
+        override fun onWebFavoriteAction(
+            action: String,
+            title: String,
+            artist: String,
+            album: String,
+            artworkUrl: String,
+            pageUrl: String,
+        ) {
+            val state = uiState.value
+            val resolvedTitle = title.trim().ifBlank { state.currentTrackTitle.trim() }
+            if (resolvedTitle.isBlank()) return
+            val resolvedArtist = artist.trim().ifBlank { state.currentTrackArtist.trim() }
+            val resolvedAlbum = album.trim().ifBlank { state.currentTrackAlbum.trim() }
+            val safeUrl = pageUrl.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: musicWebView.url
+                ?: AppTab.MUSIC.url
+            lifecycleScope.launch {
+                when (action) {
+                    "remove" -> {
+                        val removed = repository.removeWebTrackFromFavorites(resolvedTitle, resolvedArtist)
+                        if (removed) {
+                            showMessage(getString(R.string.playlist_unfavorited))
+                        }
+                    }
+                    "add" -> {
+                        val saved = repository.saveWebTrackBookmark(
+                            title = resolvedTitle,
+                            artist = resolvedArtist,
+                            album = resolvedAlbum,
+                            url = safeUrl,
+                        )
+                        if (saved != null) {
+                            showMessage(getString(R.string.playlist_favorited))
+                        }
+                    }
+                    else -> {
+                        val nowFav = repository.toggleWebTrackFavorite(
+                            title = resolvedTitle,
+                            artist = resolvedArtist,
+                            album = resolvedAlbum,
+                            url = safeUrl,
+                        )
+                        showMessage(
+                            getString(if (nowFav) R.string.playlist_favorited else R.string.playlist_unfavorited),
+                        )
+                    }
+                }
+            }
+        }
+
+        override fun onWebAddToPlaylistAction(
+            playlistName: String,
+            title: String,
+            artist: String,
+            album: String,
+            artworkUrl: String,
+            pageUrl: String,
+        ) {
+            val state = uiState.value
+            val resolvedTitle = title.trim().ifBlank { state.currentTrackTitle.trim() }
+            if (playlistName.isBlank() || resolvedTitle.isBlank()) return
+            val resolvedArtist = artist.trim().ifBlank { state.currentTrackArtist.trim() }
+            val resolvedAlbum = album.trim().ifBlank { state.currentTrackAlbum.trim() }
+            val safeUrl = pageUrl.takeIf { it.startsWith("https://", ignoreCase = true) }
+                ?: musicWebView.url
+                ?: AppTab.MUSIC.url
+            lifecycleScope.launch {
+                val result = repository.addWebTrackToNamedPlaylist(
+                    playlistName = playlistName,
+                    title = resolvedTitle,
+                    artist = resolvedArtist,
+                    album = resolvedAlbum,
+                    url = safeUrl,
+                )
+                if (result != null) {
+                    showMessage(getString(R.string.playlist_added_to, result.first.name))
+                }
+            }
+        }
+
         override fun onBeginBlobDownload(
             downloadId: String,
             fileName: String,
@@ -479,6 +559,11 @@ class MainActivity : ComponentActivity(),
                     onSetSleepTimer = ::startSleepTimer,
                     onCancelSleepTimer = ::cancelSleepTimer,
                     onToggleFavoriteWebTrack = ::toggleFavoriteWebTrack,
+                    onOpenWebTrackPlaylistPicker = ::openWebTrackPlaylistPicker,
+                    onDismissWebTrackPlaylistPicker = {
+                        uiState.update { it.copy(webPlaylistPickerTrack = null) }
+                    },
+                    onAddWebTrackToPlaylist = ::addPendingWebTrackToPlaylist,
                     onDownloadCurrentSong = {
                         ensureLegacyStorageWritePermission()
                         WebBridge.requestDownloadCurrentSong(musicWebView)
@@ -1116,27 +1201,82 @@ class MainActivity : ComponentActivity(),
 
     private fun toggleFavoriteWebTrack() {
         val state = uiState.value
-        if (state.currentTrackTitle.isBlank()) {
-            showMessage(getString(R.string.playlist_no_active_web_track))
-            return
-        }
-        lifecycleScope.launch {
-            val existing = state.offlineTracks.firstOrNull {
-                it.isWebBookmark &&
-                    it.title.equals(state.currentTrackTitle.trim(), ignoreCase = true) &&
-                    it.artist.equals(state.currentTrackArtist.trim().ifBlank { "StreamHub Music" }, ignoreCase = true)
+        val fallbackUrl = musicWebView.url ?: AppTab.MUSIC.url
+        WebBridge.readActiveTrack(musicWebView) { liveTitle, liveArtist, liveAlbum, liveUrl ->
+            val resolvedTitle = liveTitle.trim().ifBlank { state.currentTrackTitle.trim() }
+            if (resolvedTitle.isBlank()) {
+                showMessage(getString(R.string.playlist_no_active_web_track))
+                return@readActiveTrack
             }
-            if (existing != null && repository.isFavorite(existing.id)) {
-                repository.toggleFavorite(existing.id)
-                showMessage(getString(R.string.playlist_unfavorited))
-            } else {
-                repository.saveWebTrackBookmark(
-                    title = state.currentTrackTitle,
-                    artist = state.currentTrackArtist,
-                    album = state.currentTrackAlbum,
-                    url = musicWebView.url ?: AppTab.MUSIC.url,
+            val resolvedArtist = if (liveTitle.isNotBlank()) liveArtist.trim() else state.currentTrackArtist.trim()
+            val resolvedAlbum = if (liveTitle.isNotBlank()) liveAlbum.trim().ifBlank { state.currentTrackAlbum.trim() } else state.currentTrackAlbum.trim()
+            val safeUrl = liveUrl.takeIf { it.startsWith("https://", ignoreCase = true) } ?: fallbackUrl
+            uiState.update {
+                it.copy(
+                    currentTrackTitle = resolvedTitle,
+                    currentTrackArtist = resolvedArtist,
+                    currentTrackAlbum = resolvedAlbum,
                 )
-                showMessage(getString(R.string.playlist_favorited))
+            }
+            lifecycleScope.launch {
+                val nowFav = repository.toggleWebTrackFavorite(
+                    title = resolvedTitle,
+                    artist = resolvedArtist,
+                    album = resolvedAlbum,
+                    url = safeUrl,
+                )
+                showMessage(
+                    getString(if (nowFav) R.string.playlist_favorited else R.string.playlist_unfavorited),
+                )
+            }
+        }
+    }
+
+    private fun openWebTrackPlaylistPicker() {
+        val state = uiState.value
+        val fallbackUrl = musicWebView.url ?: AppTab.MUSIC.url
+        WebBridge.readActiveTrack(musicWebView) { liveTitle, liveArtist, liveAlbum, liveUrl ->
+            val resolvedTitle = liveTitle.trim().ifBlank { state.currentTrackTitle.trim() }
+            if (resolvedTitle.isBlank()) {
+                showMessage(getString(R.string.playlist_no_active_web_track))
+                return@readActiveTrack
+            }
+            val resolvedArtist = if (liveTitle.isNotBlank()) liveArtist.trim() else state.currentTrackArtist.trim()
+            val resolvedAlbum = if (liveTitle.isNotBlank()) liveAlbum.trim().ifBlank { state.currentTrackAlbum.trim() } else state.currentTrackAlbum.trim()
+            val safeUrl = liveUrl.takeIf { it.startsWith("https://", ignoreCase = true) } ?: fallbackUrl
+            val pendingTrack = LocalTrack(
+                id = "web_pending",
+                title = resolvedTitle,
+                artist = resolvedArtist.ifBlank { "StreamHub Music" },
+                album = resolvedAlbum,
+                uriString = safeUrl,
+                isDownloaded = false,
+                isWebBookmark = true,
+            )
+            uiState.update {
+                it.copy(
+                    currentTrackTitle = resolvedTitle,
+                    currentTrackArtist = resolvedArtist,
+                    currentTrackAlbum = resolvedAlbum,
+                    webPlaylistPickerTrack = pendingTrack,
+                )
+            }
+        }
+    }
+
+    private fun addPendingWebTrackToPlaylist(playlistId: String, track: LocalTrack) {
+        uiState.update { it.copy(webPlaylistPickerTrack = null) }
+        lifecycleScope.launch {
+            val saved = repository.saveWebTrackBookmark(
+                title = track.title,
+                artist = track.artist,
+                album = track.album,
+                url = track.uriString,
+                playlistId = playlistId,
+            )
+            if (saved != null) {
+                val name = repository.playlists.value.firstOrNull { it.id == playlistId }?.name ?: "Playlist"
+                showMessage(getString(R.string.playlist_added_to, name))
             }
         }
     }
