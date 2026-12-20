@@ -376,6 +376,26 @@ class MainActivity : ComponentActivity(),
             }
         }
 
+        override fun onSitePlaylistsSynced(playlistsJson: String) {
+            val remote = parseSitePlaylistsJson(playlistsJson)
+            if (remote.isEmpty()) return
+            lifecycleScope.launch {
+                repository.syncSitePlaylists(remote)
+            }
+        }
+
+        override fun onSitePlaylistTracksSynced(
+            playlistName: String,
+            playlistUrl: String,
+            tracksJson: String,
+        ) {
+            val tracks = parseSiteTracksJson(tracksJson)
+            if (tracks.isEmpty()) return
+            lifecycleScope.launch {
+                repository.syncSitePlaylistTracks(playlistName, playlistUrl, tracks)
+            }
+        }
+
         override fun onBeginBlobDownload(
             downloadId: String,
             fileName: String,
@@ -601,18 +621,7 @@ class MainActivity : ComponentActivity(),
                     onToggleFavoriteTrack = ::toggleFavoriteTrack,
                     onRemoveOfflineTrack = ::removeOfflineTrack,
                     onCreatePlaylist = ::createPlaylist,
-                    onRenamePlaylist = ::renamePlaylist,
-                    onDeletePlaylist = ::deletePlaylist,
                     onAddTrackToPlaylist = ::addTrackToPlaylist,
-                    onAddTracksToPlaylist = ::addTracksToPlaylist,
-                    onRemoveTrackFromPlaylist = ::removeTrackFromPlaylist,
-                    onOpenWebTrackInMusic = ::openWebTrackInMusic,
-                    onExportPlaylists = {
-                        exportPlaylistsLauncher.launch("streamhub-playlists-backup.json")
-                    },
-                    onImportPlaylists = {
-                        importPlaylistsLauncher.launch(arrayOf("application/json", "*/*"))
-                    },
                 )
             }
         }
@@ -1344,6 +1353,84 @@ class MainActivity : ComponentActivity(),
             if (musicWebView.url != track.uriString) {
                 musicWebView.loadUrl(track.uriString)
             }
+        }
+    }
+
+    private fun openPlaylistInMusic(playlist: Playlist) {
+        val url = playlist.sourceUrl.trim()
+        selectTab(AppTab.MUSIC)
+        if (url.startsWith("https://", ignoreCase = true) &&
+            WebViewConfigurator.isAllowedHost(android.net.Uri.parse(url).host, AppTab.MUSIC)
+        ) {
+            if (musicWebView.url != url) {
+                musicWebView.loadUrl(url)
+            }
+        }
+    }
+
+    private fun syncSitePlaylistsManually() {
+        WebBridge.syncSitePlaylists(musicWebView, force = true) { json ->
+            val remote = parseSitePlaylistsJson(json)
+            if (remote.isEmpty()) {
+                showMessage(getString(R.string.playlist_sync_empty))
+                return@syncSitePlaylists
+            }
+            lifecycleScope.launch {
+                val changed = repository.syncSitePlaylists(remote)
+                if (changed > 0) {
+                    showMessage(getString(R.string.playlist_synced_count, changed))
+                } else {
+                    showMessage(getString(R.string.playlist_sync_up_to_date))
+                }
+            }
+        }
+    }
+
+    private fun parseSitePlaylistsJson(json: String): List<SitePlaylistInfo> {
+        if (json.isBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(json)
+            val result = mutableListOf<SitePlaylistInfo>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val name = obj.optString("name", "").trim()
+                if (name.isBlank()) continue
+                result.add(
+                    SitePlaylistInfo(
+                        name = name,
+                        url = obj.optString("url", "").trim(),
+                        artworkUrl = obj.optString("artworkUrl", "").trim(),
+                        isFavorites = obj.optBoolean("isFavorites", false),
+                    ),
+                )
+            }
+            result
+        } catch (_: Throwable) {
+            emptyList()
+        }
+    }
+
+    private fun parseSiteTracksJson(json: String): List<SiteTrackInfo> {
+        if (json.isBlank()) return emptyList()
+        return try {
+            val arr = org.json.JSONArray(json)
+            val result = mutableListOf<SiteTrackInfo>()
+            for (i in 0 until arr.length()) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val title = obj.optString("title", "").trim()
+                if (title.isBlank()) continue
+                result.add(
+                    SiteTrackInfo(
+                        title = title,
+                        artist = obj.optString("artist", "").trim(),
+                        album = obj.optString("album", "").trim(),
+                        url = obj.optString("url", "").trim(),
+                    ),
+                )
+            }
+            result
+        } catch (_: Throwable) {
+            emptyList()
         }
     }
 

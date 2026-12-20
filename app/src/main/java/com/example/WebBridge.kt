@@ -44,6 +44,8 @@ class WebBridge(
             artworkUrl: String,
             pageUrl: String,
         ) {}
+        fun onSitePlaylistsSynced(playlistsJson: String) {}
+        fun onSitePlaylistTracksSynced(playlistName: String, playlistUrl: String, tracksJson: String) {}
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -213,6 +215,26 @@ class WebBridge(
         }
     }
 
+    @JavascriptInterface
+    fun onSitePlaylists(playlistsJson: String?) {
+        val safeJson = playlistsJson?.trim().orEmpty()
+        if (safeJson.isEmpty()) return
+        mainHandler.post {
+            listener.onSitePlaylistsSynced(safeJson)
+        }
+    }
+
+    @JavascriptInterface
+    fun onSitePlaylistTracks(playlistName: String?, playlistUrl: String?, tracksJson: String?) {
+        val safeName = playlistName?.trim().orEmpty()
+        val safeUrl = playlistUrl?.trim().orEmpty()
+        val safeTracks = tracksJson?.trim().orEmpty()
+        if (safeTracks.isEmpty() || (safeName.isEmpty() && safeUrl.isEmpty())) return
+        mainHandler.post {
+            listener.onSitePlaylistTracksSynced(safeName, safeUrl, safeTracks)
+        }
+    }
+
     companion object {
         const val MUSIC_INTERFACE_NAME = "AndroidMediaBridge"
         const val MOVIES_INTERFACE_NAME = "AndroidVideoBridge"
@@ -252,6 +274,43 @@ class WebBridge(
 
         fun closeMusicSidebar(webView: WebView?) {
             evaluate(webView, "window.__streamhub && window.__streamhub.closeSidebar();")
+        }
+
+        fun syncSitePlaylists(
+            webView: WebView?,
+            force: Boolean = true,
+            callback: ((json: String) -> Unit)? = null,
+        ) {
+            if (webView == null) {
+                callback?.invoke("[]")
+                return
+            }
+            val script = "(function(){return window.__streamhub && window.__streamhub.syncSitePlaylists ? window.__streamhub.syncSitePlaylists($force) : '[]';})();"
+            val run: () -> Unit = {
+                try {
+                    webView.evaluateJavascript(script) { raw ->
+                        if (callback == null) return@evaluateJavascript
+                        try {
+                            if (raw.isNullOrBlank() || raw == "null") {
+                                callback("[]")
+                                return@evaluateJavascript
+                            }
+                            val unwrapped = org.json.JSONTokener(raw).nextValue()
+                            val jsonStr = if (unwrapped is String) unwrapped else raw
+                            callback(jsonStr.ifBlank { "[]" })
+                        } catch (_: Throwable) {
+                            callback("[]")
+                        }
+                    }
+                } catch (_: Throwable) {
+                    callback?.invoke("[]")
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                run()
+            } else {
+                webView.post(run)
+            }
         }
 
         fun readActiveTrack(
@@ -1194,11 +1253,22 @@ class WebBridge(
                     getActiveTrack: function() {
                         return readActiveTrackObject();
                     },
+                    syncSitePlaylists: function(force) {
+                        var list = scrapeSitePlaylists(!!force);
+                        scrapeCurrentPlaylistTracks(!!force);
+                        try {
+                            return JSON.stringify(list || []);
+                        } catch (e) {
+                            return "[]";
+                        }
+                    },
                     syncNow: function() {
                         scanMedia();
                         readMetadata();
                         safePostState(anyMediaPlaying());
                         applyMobileLayoutFix();
+                        scrapeSitePlaylists(false);
+                        scrapeCurrentPlaylistTracks(false);
                     }
                 };
 
@@ -2129,6 +2199,322 @@ class WebBridge(
                     } catch (e) {}
                 }
 
+                // ---- Site playlist & tracklist scraper ----
+                var lastSitePlaylistsSig = "";
+                var lastSitePlaylistTracksSig = "";
+                var lastScrapedPlaylistsByUrl = {};
+                var lastPlaylistScrapeTime = 0;
+
+                var IGNORED_PLAYLIST_LABELS = {
+                    "playlists": true,
+                    "all playlists": true,
+                    "new playlist": true,
+                    "create playlist": true,
+                    "create": true,
+                    "add playlist": true,
+                    "add": true,
+                    "+": true,
+                    "home": true,
+                    "new": true,
+                    "top charts": true,
+                    "charts": true,
+                    "radio": true,
+                    "settings": true,
+                    "recently added": true,
+                    "artists": true,
+                    "albums": true,
+                    "songs": true,
+                    "music videos": true,
+                    "search": true,
+                    "listen now": true,
+                    "browse": true,
+                    "library": true,
+                    "account": true,
+                    "sign in": true,
+                    "log in": true,
+                    "more": true,
+                    "edit": true,
+                    "delete": true
+                };
+
+                function resolveHttpsUrl(rawHref) {
+                    if (!rawHref) return "";
+                    try {
+                        var u = new URL(rawHref, window.location.origin);
+                        if (u.protocol === "https:") return u.href;
+                    } catch (e) {}
+                    return "";
+                }
+
+                function isFavoritePlaylistName(name) {
+                    var l = String(name || "").trim().toLowerCase();
+                    return l === "favorite songs" || l === "favourite songs" || l === "favorites" || l === "favourites";
+                }
+
+                function extractPlaylistLabel(el) {
+                    if (!el) return "";
+                    var parts = [];
+                    var walker = document.createTreeWalker(el, NodeFilter.SHOW_TEXT, null, false);
+                    var n;
+                    while ((n = walker.nextNode())) {
+                        var p = n.parentElement;
+                        if (p && el.tagName !== "BUTTON") {
+                            var btnAncestor = p.closest ? p.closest("button") : null;
+                            if (btnAncestor && btnAncestor !== el && el.contains(btnAncestor)) continue;
+                        }
+                        var t = String(n.nodeValue || "").replace(/\s+/g, " ").trim();
+                        if (t) parts.push(t);
+                    }
+                    var label = parts.join(" ").replace(/\s+/g, " ").trim();
+                    if (!label) {
+                        label = String(el.getAttribute("aria-label") || el.getAttribute("title") || "").trim();
+                    }
+                    return label.slice(0, 80);
+                }
+
+                function extractPlaylistArtwork(el) {
+                    if (!el) return "";
+                    var img = el.querySelector ? el.querySelector("img") : null;
+                    if (!img) return "";
+                    var src = img.currentSrc || img.src || img.getAttribute("src") || "";
+                    if (src.indexOf("https://") === 0 || src.indexOf("data:image/") === 0) {
+                        if (img.naturalWidth > 0 && img.naturalWidth < 12) return "";
+                        return src;
+                    }
+                    return "";
+                }
+
+                function isPlaylistHeadingText(text) {
+                    var l = String(text || "").replace(/\s+/g, " ").trim().toLowerCase();
+                    return l === "playlists" || l === "my playlists" || l === "your playlists";
+                }
+
+                function scrapeSitePlaylists(force) {
+                    try {
+                        var sidebar = (detectedSidebarEl && document.body && document.body.contains(detectedSidebarEl))
+                            ? detectedSidebarEl
+                            : findSidebarElement();
+                        if (!sidebar) return [];
+
+                        var collected = [];
+                        var byName = {};
+
+                        function addCandidate(name, url, artworkUrl) {
+                            var cleanName = String(name || "").replace(/\s+/g, " ").trim();
+                            if (!cleanName || cleanName.length < 1 || cleanName.length > 80) return;
+                            var key = cleanName.toLowerCase();
+                            if (IGNORED_PLAYLIST_LABELS[key]) return;
+                            if (isTimestampText(cleanName)) return;
+                            if (/^\d+$/.test(cleanName)) return;
+
+                            var safeUrl = resolveHttpsUrl(url);
+                            var safeArt = (artworkUrl && (artworkUrl.indexOf("https://") === 0 || artworkUrl.indexOf("data:image/") === 0))
+                                ? artworkUrl
+                                : "";
+                            var isFav = isFavoritePlaylistName(cleanName);
+
+                            if (byName[key]) {
+                                var existing = byName[key];
+                                if (!existing.url && safeUrl) existing.url = safeUrl;
+                                if (!existing.artworkUrl && safeArt) existing.artworkUrl = safeArt;
+                                return;
+                            }
+                            var item = {
+                                name: cleanName,
+                                url: safeUrl,
+                                artworkUrl: safeArt,
+                                isFavorites: isFav
+                            };
+                            byName[key] = item;
+                            collected.push(item);
+                            if (safeUrl) lastScrapedPlaylistsByUrl[safeUrl] = cleanName;
+                        }
+
+                        // Strategy 1: Find the "Playlists" section header inside the sidebar and read its sibling/child rows
+                        var headerCandidates = sidebar.querySelectorAll("h1, h2, h3, h4, h5, p, span, div, label");
+                        var sectionRoot = null;
+                        for (var h = 0; h < headerCandidates.length; h++) {
+                            var hEl = headerCandidates[h];
+                            var hText = String(hEl.textContent || "").replace(/\s+/g, " ").trim();
+                            // Strip trailing "+" if button is inside header
+                            var hTextNoPlus = hText.replace(/\+$/, "").trim();
+                            if (isPlaylistHeadingText(hText) || isPlaylistHeadingText(hTextNoPlus)) {
+                                // Walk up to the container holding the section items
+                                var parent = hEl.parentElement;
+                                var steps = 0;
+                                while (parent && parent !== sidebar && steps < 3) {
+                                    var linkOrImgCount = parent.querySelectorAll("a, button, li, [role='button'], [role='link']").length;
+                                    var textLen = String(parent.textContent || "").trim().length;
+                                    if (linkOrImgCount >= 2 && textLen > 20) {
+                                        sectionRoot = parent;
+                                        break;
+                                    }
+                                    parent = parent.parentElement;
+                                    steps++;
+                                }
+                                if (!sectionRoot && hEl.parentElement) {
+                                    sectionRoot = hEl.parentElement.parentElement || hEl.parentElement;
+                                }
+                                if (sectionRoot) break;
+                            }
+                        }
+
+                        if (sectionRoot) {
+                            var rows = sectionRoot.querySelectorAll("a, li, button, [role='button'], [role='link']");
+                            for (var r = 0; r < rows.length; r++) {
+                                var row = rows[r];
+                                // Ignore tiny icon-only buttons like "+" or "..."
+                                var rowLabel = extractPlaylistLabel(row);
+                                if (!rowLabel) continue;
+                                // Skip if this wrapper contains multiple nested playlist links
+                                if (row.tagName !== "A" && row.querySelectorAll("a").length > 1) continue;
+                                if (row.querySelectorAll("img").length > 1) continue;
+                                var link = row.tagName === "A" ? row : (row.querySelector ? row.querySelector("a[href]") : null);
+                                var href = link ? link.getAttribute("href") : "";
+                                var art = extractPlaylistArtwork(row);
+                                addCandidate(rowLabel, href, art);
+                            }
+
+                            // Fallback for clickable <div> items inside the Playlists section
+                            if (collected.length <= 1) {
+                                var divs = sectionRoot.querySelectorAll("div");
+                                for (var d = 0; d < divs.length; d++) {
+                                    var dv = divs[d];
+                                    if (dv.querySelectorAll("div").length > 2) continue;
+                                    if (dv.querySelectorAll("img").length > 1) continue;
+                                    var rect = dv.getBoundingClientRect();
+                                    if (rect.height > 76) continue;
+                                    var dLabel = extractPlaylistLabel(dv);
+                                    if (!dLabel) continue;
+                                    var dLink = dv.querySelector("a[href]");
+                                    var dHref = dLink ? dLink.getAttribute("href") : "";
+                                    var dArt = extractPlaylistArtwork(dv);
+                                    addCandidate(dLabel, dHref, dArt);
+                                }
+                            }
+                        }
+
+                        // Strategy 2: Any explicit playlist link inside the sidebar
+                        var playlistLinks = sidebar.querySelectorAll("a[href*='/playlist'], a[href*='playlist']");
+                        for (var p = 0; p < playlistLinks.length; p++) {
+                            var plLink = playlistLinks[p];
+                            var pLabel = extractPlaylistLabel(plLink);
+                            var pHref = plLink.getAttribute("href") || "";
+                            var pArt = extractPlaylistArtwork(plLink);
+                            addCandidate(pLabel, pHref, pArt);
+                        }
+
+                        var sig = "";
+                        for (var i = 0; i < collected.length; i++) {
+                            sig += collected[i].name + "|" + collected[i].url + "|" + (collected[i].artworkUrl ? "1" : "0") + ";";
+                        }
+
+                        if ((force || (sig && sig !== lastSitePlaylistsSig)) && collected.length > 0) {
+                            lastSitePlaylistsSig = sig;
+                            if (window.AndroidMediaBridge && window.AndroidMediaBridge.onSitePlaylists) {
+                                window.AndroidMediaBridge.onSitePlaylists(JSON.stringify(collected));
+                            }
+                        }
+                        return collected;
+                    } catch (e) {
+                        return [];
+                    }
+                }
+
+                function scrapeCurrentPlaylistTracks(force) {
+                    try {
+                        var pageUrl = window.location.href || "";
+                        var matchedName = lastScrapedPlaylistsByUrl[pageUrl] || "";
+                        var isPlaylistRoute = /\/playlist(s)?(\/|\?)/i.test(pageUrl) && !/\/playlists\/?$/i.test(pageUrl);
+                        if (!isPlaylistRoute && !matchedName) return;
+
+                        var sidebar = (detectedSidebarEl && document.body && document.body.contains(detectedSidebarEl))
+                            ? detectedSidebarEl
+                            : null;
+                        var mainEl = document.querySelector("[data-sh-main='1'], main, [role='main']") || document.body;
+                        if (!mainEl) return;
+
+                        var playlistName = matchedName;
+                        if (!playlistName) {
+                            var h1 = mainEl.querySelector("h1");
+                            if (h1 && (!sidebar || !sidebar.contains(h1))) {
+                                playlistName = String(h1.textContent || "").replace(/\s+/g, " ").trim().slice(0, 80);
+                            }
+                        }
+                        if (!playlistName) return;
+                        var plLower = playlistName.toLowerCase();
+                        if (IGNORED_PLAYLIST_LABELS[plLower]) return;
+
+                        var candidates = mainEl.querySelectorAll(
+                            "[data-testid*='track' i], [data-testid*='song' i], tr, [role='row'], [class*='track-row' i], [class*='trackRow' i], [class*='song-row' i], [class*='songRow' i]"
+                        );
+                        var tracks = [];
+                        var seen = {};
+
+                        function inspectTrackRow(row) {
+                            if (tracks.length >= 150) return;
+                            if (!row || (sidebar && sidebar.contains(row))) return;
+                            if (row.closest && row.closest("[data-sh-player-card='1'], [data-sh-player-bar='1']")) return;
+                            var rect = row.getBoundingClientRect();
+                            if (rect.height < 28 || rect.height > 120 || rect.width < 160) return;
+                            var lines = extractCleanTextLines(row);
+                            if (lines.length === 0) return;
+                            var title = lines[0];
+                            if (!title || title.length < 1 || title.toLowerCase() === plLower) return;
+                            var tLower = title.toLowerCase();
+                            if (tLower === "title" || tLower === "song" || tLower === "artist" || tLower === "album" || tLower === "time") return;
+                            var artist = lines.length > 1 ? lines[1] : "";
+                            var dedupKey = tLower + "::" + artist.toLowerCase();
+                            if (seen[dedupKey]) return;
+                            seen[dedupKey] = true;
+                            var link = row.tagName === "A" ? row : (row.querySelector ? row.querySelector("a[href]") : null);
+                            var trackUrl = link ? resolveHttpsUrl(link.getAttribute("href")) : "";
+                            tracks.push({
+                                title: title,
+                                artist: artist,
+                                album: "",
+                                url: trackUrl || resolveHttpsUrl(pageUrl)
+                            });
+                        }
+
+                        for (var c = 0; c < candidates.length; c++) {
+                            inspectTrackRow(candidates[c]);
+                        }
+
+                        // Fallback: row-like items with artwork thumbnail inside the playlist main area
+                        if (tracks.length === 0) {
+                            var imgs = mainEl.querySelectorAll("img");
+                            for (var im = 0; im < imgs.length && tracks.length < 150; im++) {
+                                var img = imgs[im];
+                                if (sidebar && sidebar.contains(img)) continue;
+                                var ir = img.getBoundingClientRect();
+                                if (ir.width < 28 || ir.width > 72 || ir.height < 28 || ir.height > 72) continue;
+                                var rowEl = img.parentElement;
+                                var d = 0;
+                                while (rowEl && rowEl !== mainEl && d < 4) {
+                                    var rr = rowEl.getBoundingClientRect();
+                                    if (rr.width >= 200 && rr.height >= 36 && rr.height <= 96) {
+                                        inspectTrackRow(rowEl);
+                                        break;
+                                    }
+                                    rowEl = rowEl.parentElement;
+                                    d++;
+                                }
+                            }
+                        }
+
+                        if (tracks.length === 0) return;
+
+                        var sig = pageUrl + "::" + playlistName + "::" + tracks.length + "::" + tracks[0].title + "::" + tracks[tracks.length - 1].title;
+                        if (force || sig !== lastSitePlaylistTracksSig) {
+                            lastSitePlaylistTracksSig = sig;
+                            if (window.AndroidMediaBridge && window.AndroidMediaBridge.onSitePlaylistTracks) {
+                                window.AndroidMediaBridge.onSitePlaylistTracks(playlistName, pageUrl, JSON.stringify(tracks));
+                            }
+                        }
+                    } catch (e) {}
+                }
+
                 function scheduleMobileLayoutFix(delayMs) {
                     if (mobileFixTimer) clearTimeout(mobileFixTimer);
                     mobileFixTimer = setTimeout(applyMobileLayoutFix, delayMs || 220);
@@ -2138,18 +2524,23 @@ class WebBridge(
                 scanMedia();
                 readMetadata();
                 applyMobileLayoutFix();
-                setTimeout(applyMobileLayoutFix, 250);
-                setTimeout(applyMobileLayoutFix, 750);
-                setTimeout(applyMobileLayoutFix, 1600);
+                scrapeSitePlaylists(false);
+                scrapeCurrentPlaylistTracks(false);
+                setTimeout(function() { applyMobileLayoutFix(); scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 250);
+                setTimeout(function() { applyMobileLayoutFix(); scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 750);
+                setTimeout(function() { applyMobileLayoutFix(); scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 1600);
+                setTimeout(function() { scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 3200);
 
                 window.addEventListener("resize", function() {
                     scheduleMobileLayoutFix(120);
                 });
                 window.addEventListener("popstate", function() {
                     scheduleMobileLayoutFix(200);
+                    setTimeout(function() { scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 600);
                 });
                 window.addEventListener("hashchange", function() {
                     scheduleMobileLayoutFix(200);
+                    setTimeout(function() { scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 600);
                 });
 
                 try {
@@ -2157,6 +2548,14 @@ class WebBridge(
                         scanMedia();
                         readMetadata();
                         scheduleMobileLayoutFix(280);
+                        var now = Date.now();
+                        if (now - lastPlaylistScrapeTime > 1200) {
+                            lastPlaylistScrapeTime = now;
+                            setTimeout(function() {
+                                scrapeSitePlaylists(false);
+                                scrapeCurrentPlaylistTracks(false);
+                            }, 350);
+                        }
                     });
                     observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
                 } catch (e) {}
@@ -2164,6 +2563,8 @@ class WebBridge(
                 setInterval(function() {
                     readMetadata();
                     safePostState(anyMediaPlaying());
+                    scrapeSitePlaylists(false);
+                    scrapeCurrentPlaylistTracks(false);
                     if (
                         !isDrawerAnimating &&
                         document.documentElement &&

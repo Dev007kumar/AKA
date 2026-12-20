@@ -104,7 +104,7 @@ data class LocalTrack(
 }
 
 /**
- * User-created playlist or the pinned built-in Favorites collection.
+ * User-created playlist, synced Music-site playlist, or the pinned built-in Favorites collection.
  */
 data class Playlist(
     val id: String,
@@ -112,6 +112,25 @@ data class Playlist(
     val trackIds: List<String> = emptyList(),
     val isFavorites: Boolean = false,
     val createdAtMs: Long = System.currentTimeMillis(),
+    val isSitePlaylist: Boolean = false,
+    val sourceUrl: String = "",
+    val artworkPath: String = "",
+    val artworkUrl: String = "",
+    val remoteTrackCount: Int = 0,
+)
+
+data class SitePlaylistInfo(
+    val name: String,
+    val url: String = "",
+    val artworkUrl: String = "",
+    val isFavorites: Boolean = false,
+)
+
+data class SiteTrackInfo(
+    val title: String,
+    val artist: String = "",
+    val album: String = "",
+    val url: String = "",
 )
 
 /**

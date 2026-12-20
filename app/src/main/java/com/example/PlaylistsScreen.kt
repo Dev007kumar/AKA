@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.RemoveCircleOutline
 import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.QueueMusic
 import androidx.compose.material3.AlertDialog
@@ -75,6 +76,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import java.io.File
 
 /**
  * Playlists & Favorites tab allowing users to manage custom playlists,
@@ -97,6 +99,8 @@ fun PlaylistsScreen(
     onPlayQueue: (List<LocalTrack>, Int) -> Unit,
     onShufflePlay: (List<LocalTrack>) -> Unit,
     onOpenWebTrackInMusic: (LocalTrack) -> Unit,
+    onSyncSitePlaylists: () -> Unit,
+    onOpenPlaylistInMusic: (Playlist) -> Unit,
     onExportBackup: () -> Unit,
     onImportBackup: () -> Unit,
 ) {
@@ -196,6 +200,22 @@ fun PlaylistsScreen(
                                 )
                             }
                         }
+                        OutlinedButton(
+                            onClick = onSyncSitePlaylists,
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .height(48.dp)
+                                .testTag("playlists_sync_button"),
+                            shape = RoundedCornerShape(14.dp),
+                        ) {
+                            Icon(Icons.Filled.Sync, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = stringResource(R.string.action_sync_playlists),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                            )
+                        }
                     }
                 }
 
@@ -211,6 +231,7 @@ fun PlaylistsScreen(
                         onPlay = {
                             if (playable.isNotEmpty()) onPlayQueue(playable, 0)
                         },
+                        onOpenInMusic = { onOpenPlaylistInMusic(playlist) },
                         onRename = { renameTarget = playlist },
                         onDelete = { deleteTarget = playlist },
                     )
@@ -253,6 +274,7 @@ fun PlaylistsScreen(
                             onShuffle = {
                                 if (playableTracks.isNotEmpty()) onShufflePlay(playableTracks)
                             },
+                            onOpenInMusic = { onOpenPlaylistInMusic(panePlaylist) },
                             onAddSongs = { addTracksTarget = panePlaylist },
                             onTrackClick = { track ->
                                 if (track.isWebBookmark) {
@@ -295,6 +317,7 @@ fun PlaylistsScreen(
                 onShuffle = {
                     if (playableTracks.isNotEmpty()) onShufflePlay(playableTracks)
                 },
+                onOpenInMusic = { onOpenPlaylistInMusic(activePlaylist) },
                 onAddSongs = { addTracksTarget = activePlaylist },
                 onTrackClick = { track ->
                     if (track.isWebBookmark) {
@@ -394,6 +417,7 @@ private fun PlaylistCard(
     isSelected: Boolean = false,
     onClick: () -> Unit,
     onPlay: () -> Unit,
+    onOpenInMusic: () -> Unit,
     onRename: () -> Unit,
     onDelete: () -> Unit,
 ) {
@@ -431,25 +455,45 @@ private fun PlaylistCard(
                 .padding(start = 14.dp, end = 6.dp, top = 14.dp, bottom = 14.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            Box(
-                modifier = Modifier
-                    .size(52.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(
-                        if (playlist.isFavorites) {
-                            MaterialTheme.colorScheme.primary
-                        } else {
-                            MaterialTheme.colorScheme.secondaryContainer
-                        },
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Icon(
-                    imageVector = if (playlist.isFavorites) Icons.Filled.Favorite else Icons.Outlined.QueueMusic,
-                    contentDescription = null,
-                    tint = if (playlist.isFavorites) Color.White else MaterialTheme.colorScheme.onSecondaryContainer,
-                    modifier = Modifier.size(26.dp),
+            val hasArtwork = !playlist.isFavorites &&
+                playlist.artworkPath.isNotBlank() &&
+                remember(playlist.artworkPath) { File(playlist.artworkPath).exists() }
+            if (hasArtwork) {
+                TrackArtwork(
+                    artworkPath = playlist.artworkPath,
+                    contentDescription = playlist.name,
+                    cornerRadius = 14.dp,
+                    modifier = Modifier.size(52.dp),
                 )
+            } else {
+                Box(
+                    modifier = Modifier
+                        .size(52.dp)
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(
+                            when {
+                                playlist.isFavorites -> MaterialTheme.colorScheme.primary
+                                playlist.isSitePlaylist -> MaterialTheme.colorScheme.tertiaryContainer
+                                else -> MaterialTheme.colorScheme.secondaryContainer
+                            },
+                        ),
+                    contentAlignment = Alignment.Center,
+                ) {
+                    Icon(
+                        imageVector = when {
+                            playlist.isFavorites -> Icons.Filled.Favorite
+                            playlist.isSitePlaylist -> Icons.Filled.Public
+                            else -> Icons.Outlined.QueueMusic
+                        },
+                        contentDescription = null,
+                        tint = when {
+                            playlist.isFavorites -> Color.White
+                            playlist.isSitePlaylist -> MaterialTheme.colorScheme.onTertiaryContainer
+                            else -> MaterialTheme.colorScheme.onSecondaryContainer
+                        },
+                        modifier = Modifier.size(26.dp),
+                    )
+                }
             }
             Spacer(modifier = Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
@@ -461,13 +505,17 @@ private fun PlaylistCard(
                     overflow = TextOverflow.Ellipsis,
                 )
                 Spacer(modifier = Modifier.height(2.dp))
+                val effectiveCount = maxOf(trackCount, playlist.remoteTrackCount)
                 Text(
-                    text = if (playlist.isFavorites && trackCount == 0) {
-                        stringResource(R.string.playlist_favorites_desc)
-                    } else if (trackCount == 1) {
-                        stringResource(R.string.offline_single_track)
-                    } else {
-                        stringResource(R.string.offline_track_count, trackCount)
+                    text = when {
+                        playlist.isSitePlaylist && !playlist.isFavorites -> when {
+                            effectiveCount == 0 -> stringResource(R.string.playlist_from_music)
+                            effectiveCount == 1 -> stringResource(R.string.playlist_from_music_single)
+                            else -> stringResource(R.string.playlist_from_music_count, effectiveCount)
+                        }
+                        playlist.isFavorites && trackCount == 0 -> stringResource(R.string.playlist_favorites_desc)
+                        trackCount == 1 -> stringResource(R.string.offline_single_track)
+                        else -> stringResource(R.string.offline_track_count, trackCount)
                     },
                     style = MaterialTheme.typography.labelSmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -491,7 +539,8 @@ private fun PlaylistCard(
                     )
                 }
             }
-            if (!playlist.isFavorites) {
+            val canOpenInMusic = playlist.sourceUrl.isNotBlank()
+            if (!playlist.isFavorites || canOpenInMusic) {
                 Box {
                     IconButton(
                         onClick = { menuExpanded = true },
@@ -499,7 +548,7 @@ private fun PlaylistCard(
                     ) {
                         Icon(
                             imageVector = Icons.Filled.MoreVert,
-                            contentDescription = stringResource(R.string.action_rename),
+                            contentDescription = stringResource(R.string.action_more_options),
                             tint = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
@@ -507,22 +556,34 @@ private fun PlaylistCard(
                         expanded = menuExpanded,
                         onDismissRequest = { menuExpanded = false },
                     ) {
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.action_rename)) },
-                            leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onRename()
-                            },
-                        )
-                        DropdownMenuItem(
-                            text = { Text(stringResource(R.string.action_delete)) },
-                            leadingIcon = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onDelete()
-                            },
-                        )
+                        if (canOpenInMusic) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.action_open_in_music)) },
+                                leadingIcon = { Icon(Icons.Filled.Public, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onOpenInMusic()
+                                },
+                            )
+                        }
+                        if (!playlist.isFavorites) {
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.action_rename)) },
+                                leadingIcon = { Icon(Icons.Filled.Edit, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onRename()
+                                },
+                            )
+                            DropdownMenuItem(
+                                text = { Text(stringResource(R.string.action_delete)) },
+                                leadingIcon = { Icon(Icons.Filled.DeleteOutline, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    onDelete()
+                                },
+                            )
+                        }
                     }
                 }
             }
@@ -544,6 +605,7 @@ private fun PlaylistDetailView(
     onBack: () -> Unit,
     onPlayAll: () -> Unit,
     onShuffle: () -> Unit,
+    onOpenInMusic: () -> Unit,
     onAddSongs: () -> Unit,
     onTrackClick: (LocalTrack) -> Unit,
     onToggleFavorite: (LocalTrack) -> Unit,
@@ -572,6 +634,18 @@ private fun PlaylistDetailView(
                         }
                         Spacer(modifier = Modifier.width(4.dp))
                     }
+                    val hasDetailArtwork = !playlist.isFavorites &&
+                        playlist.artworkPath.isNotBlank() &&
+                        remember(playlist.artworkPath) { File(playlist.artworkPath).exists() }
+                    if (hasDetailArtwork) {
+                        TrackArtwork(
+                            artworkPath = playlist.artworkPath,
+                            contentDescription = playlist.name,
+                            cornerRadius = 12.dp,
+                            modifier = Modifier.size(48.dp),
+                        )
+                        Spacer(modifier = Modifier.width(12.dp))
+                    }
                     Column(modifier = Modifier.weight(1f)) {
                         Text(
                             text = playlist.name,
@@ -580,11 +654,16 @@ private fun PlaylistDetailView(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis,
                         )
+                        val effectiveDetailCount = maxOf(tracks.size, playlist.remoteTrackCount)
                         Text(
-                            text = if (tracks.size == 1) {
-                                stringResource(R.string.offline_single_track)
-                            } else {
-                                stringResource(R.string.offline_track_count, tracks.size)
+                            text = when {
+                                playlist.isSitePlaylist && !playlist.isFavorites -> when {
+                                    effectiveDetailCount == 0 -> stringResource(R.string.playlist_from_music)
+                                    effectiveDetailCount == 1 -> stringResource(R.string.playlist_from_music_single)
+                                    else -> stringResource(R.string.playlist_from_music_count, effectiveDetailCount)
+                                }
+                                tracks.size == 1 -> stringResource(R.string.offline_single_track)
+                                else -> stringResource(R.string.offline_track_count, tracks.size)
                             },
                             style = MaterialTheme.typography.labelSmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -636,6 +715,25 @@ private fun PlaylistDetailView(
                     }
                 }
 
+                if (playlist.sourceUrl.isNotBlank()) {
+                    FilledTonalButton(
+                        onClick = onOpenInMusic,
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .height(48.dp)
+                            .testTag("playlist_open_in_music_button"),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(Icons.Filled.Public, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.action_open_in_music),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+
                 OutlinedButton(
                     onClick = onAddSongs,
                     modifier = Modifier
@@ -678,7 +776,10 @@ private fun PlaylistDetailView(
                     )
                     Spacer(modifier = Modifier.height(6.dp))
                     Text(
-                        text = stringResource(R.string.playlist_empty_tracks_subtitle),
+                        text = stringResource(
+                            if (playlist.isSitePlaylist) R.string.playlist_site_empty_subtitle
+                            else R.string.playlist_empty_tracks_subtitle,
+                        ),
                         style = MaterialTheme.typography.bodyMedium,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,

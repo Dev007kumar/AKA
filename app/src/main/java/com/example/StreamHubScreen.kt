@@ -41,8 +41,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
-import androidx.compose.material.icons.automirrored.filled.QueueMusic
-import androidx.compose.material.icons.automirrored.outlined.QueueMusic
 import androidx.compose.material.icons.filled.Bedtime
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
@@ -173,14 +171,7 @@ fun StreamHubScreen(
     onToggleFavoriteTrack: (LocalTrack) -> Unit,
     onRemoveOfflineTrack: (LocalTrack) -> Unit,
     onCreatePlaylist: (String) -> Unit,
-    onRenamePlaylist: (String, String) -> Unit,
-    onDeletePlaylist: (String) -> Unit,
     onAddTrackToPlaylist: (String, LocalTrack) -> Unit,
-    onAddTracksToPlaylist: (String, List<String>) -> Unit,
-    onRemoveTrackFromPlaylist: (String, String) -> Unit,
-    onOpenWebTrackInMusic: (LocalTrack) -> Unit,
-    onExportPlaylists: () -> Unit,
-    onImportPlaylists: () -> Unit,
 ) {
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showNowPlayingSheet by remember { mutableStateOf(false) }
@@ -189,7 +180,6 @@ fun StreamHubScreen(
     var editTrackTarget by remember { mutableStateOf<LocalTrack?>(null) }
     var playlistTargetTrack by remember { mutableStateOf<LocalTrack?>(null) }
     var showQuickCreatePlaylist by remember { mutableStateOf(false) }
-    var selectedPlaylistId by remember { mutableStateOf<String?>(null) }
 
     val activeDownloadCount = remember(uiState.downloadItems) {
         uiState.downloadItems.count { it.isActive }
@@ -239,12 +229,7 @@ fun StreamHubScreen(
                             isWebMusicPlaying = uiState.isMusicPlaying,
                             isOfflinePlaying = uiState.offlinePlayer.isPlaying,
                             activeDownloadCount = activeDownloadCount,
-                            onSelectTab = { tab ->
-                                if (tab == AppTab.PLAYLISTS && uiState.selectedTab == AppTab.PLAYLISTS) {
-                                    selectedPlaylistId = null
-                                }
-                                onSelectTab(tab)
-                            },
+                            onSelectTab = onSelectTab,
                         )
                     }
                 }
@@ -261,12 +246,7 @@ fun StreamHubScreen(
                         isWebMusicPlaying = uiState.isMusicPlaying,
                         isOfflinePlaying = uiState.offlinePlayer.isPlaying,
                         activeDownloadCount = activeDownloadCount,
-                        onSelectTab = { tab ->
-                            if (tab == AppTab.PLAYLISTS && uiState.selectedTab == AppTab.PLAYLISTS) {
-                                selectedPlaylistId = null
-                            }
-                            onSelectTab(tab)
-                        },
+                        onSelectTab = onSelectTab,
                     )
                 }
 
@@ -361,29 +341,6 @@ fun StreamHubScreen(
                                 onToggleFavorite = onToggleFavoriteTrack,
                                 onAddToPlaylist = { track -> playlistTargetTrack = track },
                                 onRemoveTrack = onRemoveOfflineTrack,
-                            )
-                        }
-
-                        // Playlists & Favorites overlay
-                        if (uiState.selectedTab == AppTab.PLAYLISTS && showChrome) {
-                            PlaylistsScreen(
-                                playlists = uiState.playlists,
-                                allTracks = uiState.offlineTracks,
-                                currentPlayingTrackId = uiState.offlinePlayer.currentTrack?.id,
-                                isOfflinePlaying = uiState.offlinePlayer.isPlaying,
-                                selectedPlaylistId = selectedPlaylistId,
-                                onSelectPlaylist = { selectedPlaylistId = it },
-                                onCreatePlaylist = onCreatePlaylist,
-                                onRenamePlaylist = onRenamePlaylist,
-                                onDeletePlaylist = onDeletePlaylist,
-                                onAddTracksToPlaylist = onAddTracksToPlaylist,
-                                onRemoveTrackFromPlaylist = onRemoveTrackFromPlaylist,
-                                onToggleFavorite = onToggleFavoriteTrack,
-                                onPlayQueue = onPlayOfflineQueue,
-                                onShufflePlay = onShufflePlayOffline,
-                                onOpenWebTrackInMusic = onOpenWebTrackInMusic,
-                                onExportBackup = onExportPlaylists,
-                                onImportBackup = onImportPlaylists,
                             )
                         }
                     }
@@ -1060,7 +1017,6 @@ private fun tabIcon(tab: AppTab, selected: Boolean) = when (tab) {
     AppTab.MUSIC -> if (selected) Icons.Filled.MusicNote else Icons.Outlined.MusicNote
     AppTab.MOVIES -> if (selected) Icons.Filled.Movie else Icons.Outlined.Movie
     AppTab.OFFLINE -> if (selected) Icons.Filled.DownloadForOffline else Icons.Outlined.DownloadForOffline
-    AppTab.PLAYLISTS -> if (selected) Icons.AutoMirrored.Filled.QueueMusic else Icons.AutoMirrored.Outlined.QueueMusic
 }
 
 @Composable

@@ -517,6 +517,261 @@ class LocalMusicRepository(private val context: Context) {
         }
     }
 
+    /**
+     * Merges playlists discovered from the Music website sidebar into the native Playlists tab
+     * without removing existing local playlists or previously saved songs. Also caches HTTPS
+     * playlist thumbnails locally for offline display.
+     */
+    suspend fun syncSitePlaylists(remote: List<SitePlaylistInfo>): Int = withContext(Dispatchers.IO) {
+        if (remote.isEmpty()) return@withContext 0
+        var newOrUpdatedCount = 0
+        val artFetchTargets = mutableListOf<Pair<String, String>>() // playlistId -> artworkUrl
+
+        synchronized(libraryLock) {
+            val basePlaylists = ensureFavoritesExists(_playlists.value).toMutableList()
+            val favNameLower = context.getString(R.string.playlist_favorites).lowercase(Locale.ROOT)
+            var dirty = false
+
+            for (info in remote) {
+                val cleanName = info.name.trim().take(80)
+                if (cleanName.isBlank()) continue
+                val cleanUrl = info.url.trim().takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+                val cleanArtUrl = info.artworkUrl.trim().takeIf {
+                    it.startsWith("https://", ignoreCase = true) || it.startsWith("data:image/", ignoreCase = true)
+                }.orEmpty()
+                val lower = cleanName.lowercase(Locale.ROOT)
+                val isFav = info.isFavorites ||
+                    lower == "favorites" ||
+                    lower == "favourites" ||
+                    lower == "favorite songs" ||
+                    lower == "favourite songs" ||
+                    lower == favNameLower
+
+                val targetIdx = if (isFav) {
+                    basePlaylists.indexOfFirst { it.isFavorites }
+                } else {
+                    basePlaylists.indexOfFirst {
+                        !it.isFavorites && (
+                            (cleanUrl.isNotBlank() && it.sourceUrl == cleanUrl) ||
+                                it.name.equals(cleanName, ignoreCase = true)
+                            )
+                    }
+                }
+
+                if (targetIdx >= 0) {
+                    val existing = basePlaylists[targetIdx]
+                    val nextSource = cleanUrl.ifBlank { existing.sourceUrl }
+                    val nextArtUrl = cleanArtUrl.ifBlank { existing.artworkUrl }
+                    val updated = existing.copy(
+                        isSitePlaylist = if (existing.isFavorites) existing.isSitePlaylist else true,
+                        sourceUrl = nextSource,
+                        artworkUrl = nextArtUrl,
+                    )
+                    if (updated != existing) {
+                        basePlaylists[targetIdx] = updated
+                        dirty = true
+                        newOrUpdatedCount++
+                    }
+                    if (!existing.isFavorites && nextArtUrl.isNotBlank() &&
+                        (existing.artworkPath.isBlank() || !File(existing.artworkPath).exists() || nextArtUrl != existing.artworkUrl)
+                    ) {
+                        artFetchTargets.add(existing.id to nextArtUrl)
+                    }
+                } else if (!isFav) {
+                    val newId = "site_${UUID.randomUUID()}"
+                    basePlaylists.add(
+                        Playlist(
+                            id = newId,
+                            name = cleanName,
+                            trackIds = emptyList(),
+                            isFavorites = false,
+                            isSitePlaylist = true,
+                            sourceUrl = cleanUrl,
+                            artworkUrl = cleanArtUrl,
+                        ),
+                    )
+                    if (cleanArtUrl.isNotBlank()) {
+                        artFetchTargets.add(newId to cleanArtUrl)
+                    }
+                    dirty = true
+                    newOrUpdatedCount++
+                }
+            }
+
+            if (dirty) {
+                _playlists.value = basePlaylists
+                saveToDiskLocked()
+            }
+        }
+
+        // Cache playlist thumbnails safely off the lock so artwork displays cleanly even offline
+        for ((playlistId, artUrl) in artFetchTargets) {
+            val savedPath = downloadOrDecodePlaylistArtwork(playlistId, artUrl) ?: continue
+            synchronized(libraryLock) {
+                val updated = _playlists.value.map { pl ->
+                    if (pl.id == playlistId) pl.copy(artworkPath = savedPath) else pl
+                }
+                _playlists.value = updated
+                saveToDiskLocked()
+            }
+        }
+
+        newOrUpdatedCount
+    }
+
+    /**
+     * Merges tracks scraped from an opened Music-site playlist page into the matching native playlist.
+     */
+    suspend fun syncSitePlaylistTracks(
+        playlistName: String,
+        sourceUrl: String,
+        tracks: List<SiteTrackInfo>,
+    ): Int = withContext(Dispatchers.IO) {
+        val cleanName = playlistName.trim().take(80)
+        val cleanUrl = sourceUrl.trim().takeIf { it.startsWith("https://", ignoreCase = true) }.orEmpty()
+        if ((cleanName.isBlank() && cleanUrl.isBlank()) || tracks.isEmpty()) return@withContext 0
+
+        synchronized(libraryLock) {
+            val basePlaylists = ensureFavoritesExists(_playlists.value).toMutableList()
+            val lower = cleanName.lowercase(Locale.ROOT)
+            val favNameLower = context.getString(R.string.playlist_favorites).lowercase(Locale.ROOT)
+            val isFavAlias = lower == "favorites" ||
+                lower == "favourites" ||
+                lower == "favorite songs" ||
+                lower == "favourite songs" ||
+                lower == favNameLower
+
+            var targetIdx = if (isFavAlias) {
+                basePlaylists.indexOfFirst { it.isFavorites }
+            } else {
+                basePlaylists.indexOfFirst {
+                    !it.isFavorites && (
+                        (cleanUrl.isNotBlank() && it.sourceUrl == cleanUrl) ||
+                            (cleanName.isNotBlank() && it.name.equals(cleanName, ignoreCase = true))
+                        )
+                }
+            }
+
+            if (targetIdx < 0 && cleanName.isNotBlank()) {
+                val created = Playlist(
+                    id = "site_${UUID.randomUUID()}",
+                    name = cleanName,
+                    trackIds = emptyList(),
+                    isFavorites = false,
+                    isSitePlaylist = true,
+                    sourceUrl = cleanUrl,
+                )
+                basePlaylists.add(created)
+                targetIdx = basePlaylists.lastIndex
+            }
+            if (targetIdx < 0) return@synchronized 0
+
+            val existing = basePlaylists[targetIdx]
+            val tracksMutable = _tracks.value.toMutableList()
+            val mergedIds = LinkedHashSet(existing.trackIds)
+            var addedCount = 0
+
+            for (item in tracks) {
+                val tTitle = item.title.trim()
+                if (tTitle.isBlank()) continue
+                val tArtist = item.artist.trim().ifBlank { "StreamHub Music" }
+                val tUrl = item.url.trim().takeIf { it.startsWith("https://", ignoreCase = true) }
+                    ?: cleanUrl.ifBlank { AppTab.MUSIC.url }
+
+                val existingTrack = tracksMutable.firstOrNull {
+                    it.isWebBookmark &&
+                        it.title.equals(tTitle, ignoreCase = true) &&
+                        it.artist.equals(tArtist, ignoreCase = true)
+                }
+                val track = existingTrack ?: LocalTrack(
+                    id = "web_${UUID.randomUUID()}",
+                    title = tTitle,
+                    artist = tArtist,
+                    album = item.album.trim(),
+                    uriString = tUrl,
+                    isDownloaded = false,
+                    isWebBookmark = true,
+                ).also { tracksMutable.add(it) }
+
+                if (mergedIds.add(track.id)) {
+                    addedCount++
+                }
+            }
+
+            val nextCount = maxOf(existing.remoteTrackCount, tracks.size)
+            if (addedCount > 0 || nextCount != existing.remoteTrackCount || (cleanUrl.isNotBlank() && existing.sourceUrl.isBlank())) {
+                _tracks.value = tracksMutable
+                basePlaylists[targetIdx] = existing.copy(
+                    trackIds = mergedIds.toList(),
+                    isSitePlaylist = if (existing.isFavorites) existing.isSitePlaylist else true,
+                    sourceUrl = existing.sourceUrl.ifBlank { cleanUrl },
+                    remoteTrackCount = nextCount,
+                )
+                _playlists.value = basePlaylists
+                saveToDiskLocked()
+            }
+            addedCount
+        }
+    }
+
+    private fun downloadOrDecodePlaylistArtwork(playlistId: String, artUrl: String): String? {
+        return try {
+            val bytes: ByteArray = if (artUrl.startsWith("data:image/", ignoreCase = true)) {
+                val comma = artUrl.indexOf(',')
+                if (comma < 0) return null
+                android.util.Base64.decode(artUrl.substring(comma + 1), android.util.Base64.DEFAULT)
+            } else if (artUrl.startsWith("https://", ignoreCase = true)) {
+                val conn = (java.net.URL(artUrl).openConnection() as? javax.net.ssl.HttpsURLConnection) ?: return null
+                try {
+                    conn.connectTimeout = 8000
+                    conn.readTimeout = 8000
+                    conn.instanceFollowRedirects = true
+                    if (conn.responseCode !in 200..299) return null
+                    conn.inputStream.use { input ->
+                        val out = java.io.ByteArrayOutputStream()
+                        val buf = ByteArray(8192)
+                        var total = 0
+                        while (true) {
+                            val read = input.read(buf)
+                            if (read <= 0) break
+                            total += read
+                            if (total > 2 * 1024 * 1024) return null
+                            out.write(buf, 0, read)
+                        }
+                        out.toByteArray()
+                    }
+                } finally {
+                    conn.disconnect()
+                }
+            } else {
+                return null
+            }
+
+            if (bytes.isEmpty()) return null
+            val bitmap = BitmapFactory.decodeByteArray(bytes, 0, bytes.size) ?: return null
+            val maxDim = 256
+            val scaled = if (bitmap.width > maxDim || bitmap.height > maxDim) {
+                val ratio = minOf(maxDim.toFloat() / bitmap.width, maxDim.toFloat() / bitmap.height)
+                Bitmap.createScaledBitmap(
+                    bitmap,
+                    (bitmap.width * ratio).toInt().coerceAtLeast(1),
+                    (bitmap.height * ratio).toInt().coerceAtLeast(1),
+                    true,
+                ).also { if (it !== bitmap) bitmap.recycle() }
+            } else {
+                bitmap
+            }
+            val outFile = File(artworkDir, "pl_${playlistId.replace(Regex("[^a-zA-Z0-9_-]"), "_")}.jpg")
+            FileOutputStream(outFile).use { fos ->
+                scaled.compress(Bitmap.CompressFormat.JPEG, 85, fos)
+            }
+            scaled.recycle()
+            outFile.absolutePath
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     suspend fun toggleFavorite(trackId: String): Boolean = withContext(Dispatchers.IO) {
         synchronized(libraryLock) {
             var nowFavorite = false
@@ -979,6 +1234,11 @@ class LocalMusicRepository(private val context: Context) {
                         trackIds = ids.distinct(),
                         isFavorites = isFav,
                         createdAtMs = obj.optLong("createdAtMs", 0L),
+                        isSitePlaylist = obj.optBoolean("isSitePlaylist", false),
+                        sourceUrl = obj.optString("sourceUrl", ""),
+                        artworkPath = obj.optString("artworkPath", ""),
+                        artworkUrl = obj.optString("artworkUrl", ""),
+                        remoteTrackCount = obj.optInt("remoteTrackCount", 0),
                     ),
                 )
             }
@@ -1026,6 +1286,11 @@ class LocalMusicRepository(private val context: Context) {
                         put("name", p.name)
                         put("isFavorites", p.isFavorites)
                         put("createdAtMs", p.createdAtMs)
+                        put("isSitePlaylist", p.isSitePlaylist)
+                        put("sourceUrl", p.sourceUrl)
+                        put("artworkPath", p.artworkPath)
+                        put("artworkUrl", p.artworkUrl)
+                        put("remoteTrackCount", p.remoteTrackCount)
                         val idsArray = JSONArray()
                         p.trackIds.distinct().forEach { idsArray.put(it) }
                         put("trackIds", idsArray)

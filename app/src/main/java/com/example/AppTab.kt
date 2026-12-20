@@ -1,7 +1,7 @@
 package com.example
 
 /**
- * Defines the four persistent navigation tabs in StreamHub.
+ * Defines the three persistent navigation tabs in StreamHub.
  */
 enum class AppTab(
     val id: String,
@@ -29,13 +29,6 @@ enum class AppTab(
         url = "",
         baseHost = "local library",
         titleRes = R.string.tab_offline,
-        isWebTab = false,
-    ),
-    PLAYLISTS(
-        id = "playlists",
-        url = "",
-        baseHost = "saved collections",
-        titleRes = R.string.tab_playlists,
         isWebTab = false,
     );
 
