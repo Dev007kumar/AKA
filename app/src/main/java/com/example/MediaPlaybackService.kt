@@ -150,6 +150,9 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     val offlinePlayerState: StateFlow<OfflinePlayerState>
         get() = offlinePlayer.state
 
+    val dspTelemetry: StateFlow<DspTelemetry>
+        get() = offlinePlayer.dspTelemetry
+
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
             val previous = _outputDevice.value
@@ -463,6 +466,14 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     fun applyEqualizerPreset(presetName: String) {
         offlinePlayer.applyEqualizerPreset(presetName)
+    }
+
+    fun applyAdvancedEqSettings(settings: AdvancedEqSettings) {
+        offlinePlayer.applyAdvancedEqSettings(settings)
+    }
+
+    fun setVisualizerActive(active: Boolean) {
+        offlinePlayer.setVisualizerActive(active)
     }
 
     // ---- OfflineAudioPlayer.Listener ----

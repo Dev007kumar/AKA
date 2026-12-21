@@ -83,6 +83,9 @@ class MainActivity : ComponentActivity(),
     private var mediaService: MediaPlaybackService? = null
     private var isServiceBound = false
     private var serviceStateJob: Job? = null
+    private var webTelemetryJob: Job? = null
+    private var isAdvancedEqVisible = false
+    private lateinit var eqRepository: AdvancedEqRepository
     private var notificationPermissionRequested = false
     private var storagePermissionRequested = false
 
@@ -144,6 +147,82 @@ class MainActivity : ComponentActivity(),
                         }
                     } catch (_: Exception) {
                         showMessage(getString(R.string.backup_import_failed))
+                    }
+                }
+            }
+        }
+
+    // SAF launchers for EQ Presets JSON export/import & AutoEQ Headphone Profiles (.txt / .json)
+    private val exportEqPresetsLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val json = eqRepository.exportPresetsJson()
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        } ?: error("Cannot open output stream")
+                    }.onSuccess {
+                        showMessage(getString(R.string.eq_presets_exported))
+                    }.onFailure {
+                        showMessage(getString(R.string.eq_export_failed))
+                    }
+                }
+            }
+        }
+
+    private val importEqPresetsLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val count = runCatching {
+                        val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                        eqRepository.importPresetsJson(raw)
+                    }.getOrDefault(0)
+                    if (count > 0) {
+                        val all = eqRepository.getAllPresets()
+                        uiState.update { it.copy(eqPresets = all) }
+                        showMessage(getString(R.string.eq_presets_imported, count))
+                    } else {
+                        showMessage(getString(R.string.eq_import_failed))
+                    }
+                }
+            }
+        }
+
+    private val importAutoEqLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
+            if (uri != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    val imported = runCatching {
+                        val raw = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readText() }.orEmpty()
+                        val displayName = uri.lastPathSegment?.substringAfterLast('/') ?: "AutoEQ"
+                        eqRepository.importHeadphoneContent(raw, displayName)
+                    }.getOrDefault(emptyList())
+                    if (imported.isNotEmpty()) {
+                        val all = eqRepository.loadHeadphoneProfiles()
+                        uiState.update { it.copy(headphoneProfiles = all) }
+                        showMessage(getString(R.string.eq_hp_imported, imported.size))
+                    } else {
+                        showMessage(getString(R.string.eq_import_failed))
+                    }
+                }
+            }
+        }
+
+    private val exportHeadphonesLauncher =
+        registerForActivityResult(ActivityResultContracts.CreateDocument("application/json")) { uri ->
+            if (uri != null) {
+                lifecycleScope.launch(Dispatchers.IO) {
+                    runCatching {
+                        val json = eqRepository.exportHeadphonesJson()
+                        contentResolver.openOutputStream(uri)?.use { out ->
+                            out.write(json.toByteArray(Charsets.UTF_8))
+                        } ?: error("Cannot open output stream")
+                    }.onSuccess {
+                        showMessage(getString(R.string.eq_hp_exported))
+                    }.onFailure {
+                        showMessage(getString(R.string.eq_export_failed))
                     }
                 }
             }
@@ -248,6 +327,8 @@ class MainActivity : ComponentActivity(),
             val localBinder = service as? MediaPlaybackService.LocalBinder ?: return
             mediaService = localBinder.getService().also { svc ->
                 svc.setCommandListener(this@MainActivity)
+                svc.applyAdvancedEqSettings(uiState.value.advancedEqSettings)
+                svc.setVisualizerActive(isAdvancedEqVisible)
                 observeMediaService(svc)
             }
             isServiceBound = true
@@ -538,6 +619,17 @@ class MainActivity : ComponentActivity(),
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         repository = LocalMusicRepository(this)
+        eqRepository = AdvancedEqRepository(this)
+        val initialEq = eqRepository.loadSettings()
+        val initialPresets = eqRepository.getAllPresets()
+        val initialHeadphones = eqRepository.loadHeadphoneProfiles()
+        uiState.update {
+            it.copy(
+                advancedEqSettings = initialEq,
+                eqPresets = initialPresets,
+                headphoneProfiles = initialHeadphones,
+            )
+        }
         downloadQueueManager = DownloadQueueManager(this, lifecycleScope)
         observeRepository()
         lifecycleScope.launch {
@@ -637,6 +729,131 @@ class MainActivity : ComponentActivity(),
                     onActivePrevious = { mediaService?.skipActivePrevious() ?: WebBridge.sendPrevious(musicWebView) },
                     onActiveNext = { mediaService?.skipActiveNext() ?: WebBridge.sendNext(musicWebView) },
                     onActiveSeekBy = { deltaMs -> mediaService?.seekActiveBy(deltaMs) ?: WebBridge.sendSeekBy(musicWebView, deltaMs) },
+                    onAdvancedEqVisibilityChanged = ::setAdvancedEqVisible,
+                    onUpdateAdvancedEq = ::applyAndPersistAdvancedEq,
+                    onApplyEqPreset = { preset ->
+                        val cur = uiState.value.advancedEqSettings
+                        val next = cur.copy(
+                            preampDb = preset.preampDb,
+                            graphicBandsDb = preset.bandsDb,
+                            selectedPresetId = preset.id,
+                            selectedPresetName = preset.name,
+                            parametricFilters = preset.parametricFilters.ifEmpty { cur.parametricFilters },
+                            bassTuner = preset.bassTuner ?: cur.bassTuner,
+                            bassBoost = preset.bassBoost ?: cur.bassBoost,
+                            compressor = preset.compressor ?: cur.compressor,
+                            stereo = preset.stereo ?: cur.stereo,
+                            reverb = preset.reverb ?: cur.reverb,
+                        )
+                        applyAndPersistAdvancedEq(next)
+                    },
+                    onSaveCustomEqPreset = { name ->
+                        val saved = eqRepository.saveCustomPreset(name, uiState.value.advancedEqSettings)
+                        uiState.update {
+                            it.copy(
+                                eqPresets = eqRepository.getAllPresets(),
+                                advancedEqSettings = it.advancedEqSettings.copy(
+                                    selectedPresetId = saved.id,
+                                    selectedPresetName = saved.name,
+                                ),
+                            )
+                        }
+                        eqRepository.saveSettings(uiState.value.advancedEqSettings)
+                        showMessage(getString(R.string.eq_preset_saved, saved.name))
+                    },
+                    onRenameCustomEqPreset = { id, newName ->
+                        val all = eqRepository.renameCustomPreset(id, newName)
+                        val cur = uiState.value.advancedEqSettings
+                        uiState.update {
+                            it.copy(
+                                eqPresets = all,
+                                advancedEqSettings = if (cur.selectedPresetId == id) cur.copy(selectedPresetName = newName) else cur,
+                            )
+                        }
+                    },
+                    onDeleteCustomEqPreset = { id ->
+                        val all = eqRepository.deleteCustomPreset(id)
+                        uiState.update {
+                            it.copy(
+                                eqPresets = all,
+                                advancedEqSettings = if (it.advancedEqSettings.selectedPresetId == id) {
+                                    it.advancedEqSettings.copy(selectedPresetId = "preset_custom", selectedPresetName = "Custom")
+                                } else it.advancedEqSettings,
+                            )
+                        }
+                        showMessage(getString(R.string.eq_preset_deleted))
+                    },
+                    onRestoreDefaultEqPresets = {
+                        val defaults = eqRepository.restoreDefaultPresets()
+                        uiState.update { it.copy(eqPresets = defaults) }
+                        showMessage(getString(R.string.eq_presets_restored))
+                    },
+                    onImportEqPresets = { importEqPresetsLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                    onExportEqPresets = { exportEqPresetsLauncher.launch("streamhub_eq_presets.json") },
+                    onSelectHeadphoneProfile = { profile ->
+                        val next = uiState.value.advancedEqSettings.copy(
+                            autoEqEnabled = true,
+                            selectedHeadphoneId = profile.id,
+                            selectedHeadphoneName = profile.displayName,
+                            autoEqPreampDb = profile.preampDb,
+                            autoEqFilters = profile.filters,
+                        )
+                        applyAndPersistAdvancedEq(next)
+                    },
+                    onClearHeadphoneProfile = {
+                        val next = uiState.value.advancedEqSettings.copy(
+                            autoEqEnabled = false,
+                            selectedHeadphoneId = null,
+                            selectedHeadphoneName = "",
+                            autoEqPreampDb = 0f,
+                            autoEqFilters = emptyList(),
+                        )
+                        applyAndPersistAdvancedEq(next)
+                    },
+                    onToggleFavoriteHeadphone = { id ->
+                        uiState.update { it.copy(headphoneProfiles = eqRepository.toggleFavoriteHeadphone(id)) }
+                    },
+                    onDeleteHeadphoneProfile = { id ->
+                        val updated = eqRepository.deleteHeadphoneProfile(id)
+                        val cur = uiState.value.advancedEqSettings
+                        uiState.update { it.copy(headphoneProfiles = updated) }
+                        if (cur.selectedHeadphoneId == id) {
+                            applyAndPersistAdvancedEq(
+                                cur.copy(
+                                    autoEqEnabled = false,
+                                    selectedHeadphoneId = null,
+                                    selectedHeadphoneName = "",
+                                    autoEqPreampDb = 0f,
+                                    autoEqFilters = emptyList(),
+                                )
+                            )
+                        }
+                    },
+                    onCreateCustomHeadphoneProfile = { mfg, model ->
+                        val cur = uiState.value.advancedEqSettings
+                        val hp = HeadphoneProfile(
+                            manufacturer = mfg,
+                            model = model,
+                            source = "Custom",
+                            preampDb = cur.preampDb,
+                            filters = cur.parametricFilters,
+                            isCustom = true,
+                        )
+                        val updated = eqRepository.addOrUpdateHeadphoneProfile(hp)
+                        uiState.update { it.copy(headphoneProfiles = updated) }
+                        applyAndPersistAdvancedEq(
+                            cur.copy(
+                                autoEqEnabled = true,
+                                selectedHeadphoneId = hp.id,
+                                selectedHeadphoneName = hp.displayName,
+                                autoEqPreampDb = hp.preampDb,
+                                autoEqFilters = hp.filters,
+                            )
+                        )
+                        showMessage(getString(R.string.eq_hp_saved, hp.displayName))
+                    },
+                    onImportAutoEq = { importAutoEqLauncher.launch(arrayOf("text/plain", "application/json", "*/*")) },
+                    onExportHeadphones = { exportHeadphonesLauncher.launch("streamhub_headphones.json") },
                 )
             }
         }
@@ -735,6 +952,7 @@ class MainActivity : ComponentActivity(),
             // Already unregistered
         }
         downloadQueueManager.release()
+        webTelemetryJob?.cancel()
         if (isServiceBound) {
             serviceStateJob?.cancel()
             mediaService?.setCommandListener(null)
@@ -1670,6 +1888,13 @@ class MainActivity : ComponentActivity(),
                 }
             }
             launch {
+                service.dspTelemetry.collect { telemetry ->
+                    if (uiState.value.offlinePlayer.isPlaying || !uiState.value.isMusicPlaying) {
+                        uiState.update { it.copy(dspTelemetry = telemetry) }
+                    }
+                }
+            }
+            launch {
                 service.activeSource.collect { source ->
                     if (source == PlaybackSource.OFFLINE) {
                         uiState.update { it.copy(isMusicPlaying = false) }
@@ -1812,6 +2037,37 @@ class MainActivity : ComponentActivity(),
 
     override fun onOfflinePlaybackStarted() {
         WebBridge.sendPause(musicWebView)
+    }
+
+    private fun applyAndPersistAdvancedEq(settings: AdvancedEqSettings) {
+        uiState.update { it.copy(advancedEqSettings = settings) }
+        eqRepository.saveSettings(settings)
+        mediaService?.applyAdvancedEqSettings(settings)
+        WebBridge.applyDspSettings(musicWebView, settings.toJson().toString())
+    }
+
+    private fun setAdvancedEqVisible(visible: Boolean) {
+        isAdvancedEqVisible = visible
+        mediaService?.setVisualizerActive(visible)
+        WebBridge.setDspVisualizerActive(musicWebView, visible)
+        webTelemetryJob?.cancel()
+        if (visible) {
+            // Ensure Web DSP has latest settings when opened
+            WebBridge.applyDspSettings(musicWebView, uiState.value.advancedEqSettings.toJson().toString())
+            webTelemetryJob = lifecycleScope.launch {
+                while (true) {
+                    val offlineActive = uiState.value.offlinePlayer.isPlaying
+                    if (!offlineActive && (uiState.value.isMusicPlaying || uiState.value.selectedTab == AppTab.MUSIC)) {
+                        WebBridge.pollDspTelemetry(musicWebView) { tel ->
+                            if (!uiState.value.offlinePlayer.isPlaying) {
+                                uiState.update { it.copy(dspTelemetry = tel) }
+                            }
+                        }
+                    }
+                    kotlinx.coroutines.delay(90L)
+                }
+            }
+        }
     }
 
     private fun showMessage(message: String) {

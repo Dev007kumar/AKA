@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.GraphicEq
 import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
@@ -130,6 +131,10 @@ data class MainUiState(
     val downloadItems: List<DownloadQueueItem> = emptyList(),
     val playlists: List<Playlist> = emptyList(),
     val offlinePlayer: OfflinePlayerState = OfflinePlayerState(),
+    val advancedEqSettings: AdvancedEqSettings = AdvancedEqSettings(),
+    val eqPresets: List<EqPreset> = AdvancedEqRepository.BUILT_IN_PRESETS,
+    val headphoneProfiles: List<HeadphoneProfile> = emptyList(),
+    val dspTelemetry: DspTelemetry = DspTelemetry(),
 )
 
 @Composable
@@ -184,15 +189,36 @@ fun StreamHubScreen(
     onActivePrevious: () -> Unit,
     onActiveNext: () -> Unit,
     onActiveSeekBy: (Long) -> Unit,
+    onAdvancedEqVisibilityChanged: (Boolean) -> Unit = {},
+    onUpdateAdvancedEq: (AdvancedEqSettings) -> Unit = {},
+    onApplyEqPreset: (EqPreset) -> Unit = {},
+    onSaveCustomEqPreset: (String) -> Unit = {},
+    onRenameCustomEqPreset: (String, String) -> Unit = { _, _ -> },
+    onDeleteCustomEqPreset: (String) -> Unit = {},
+    onRestoreDefaultEqPresets: () -> Unit = {},
+    onImportEqPresets: () -> Unit = {},
+    onExportEqPresets: () -> Unit = {},
+    onSelectHeadphoneProfile: (HeadphoneProfile) -> Unit = {},
+    onClearHeadphoneProfile: () -> Unit = {},
+    onToggleFavoriteHeadphone: (String) -> Unit = {},
+    onDeleteHeadphoneProfile: (String) -> Unit = {},
+    onCreateCustomHeadphoneProfile: (String, String) -> Unit = { _, _ -> },
+    onImportAutoEq: () -> Unit = {},
+    onExportHeadphones: () -> Unit = {},
 ) {
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showBluetoothSheet by remember { mutableStateOf(false) }
     var showNowPlayingSheet by remember { mutableStateOf(false) }
     var showUpNextSheet by remember { mutableStateOf(false) }
     var showEffectsSheet by remember { mutableStateOf(false) }
+    var showAdvancedEqScreen by remember { mutableStateOf(false) }
     var editTrackTarget by remember { mutableStateOf<LocalTrack?>(null) }
     var playlistTargetTrack by remember { mutableStateOf<LocalTrack?>(null) }
     var showQuickCreatePlaylist by remember { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(showAdvancedEqScreen) {
+        onAdvancedEqVisibilityChanged(showAdvancedEqScreen)
+    }
 
     val activeDownloadCount = remember(uiState.downloadItems) {
         uiState.downloadItems.count { it.isActive }
@@ -281,11 +307,13 @@ fun StreamHubScreen(
                             isCurrentWebTrackFavorited = uiState.isCurrentWebTrackFavorited,
                             sleepTimerRemainingSeconds = uiState.sleepTimerRemainingSeconds,
                             outputDevice = uiState.outputDevice,
+                            advancedEqEnabled = uiState.advancedEqSettings.enabled,
                             onReload = onReloadActive,
                             onHome = onHomeActive,
                             onToggleMusicSidebar = onToggleMusicSidebar,
                             onOpenSleepTimer = { showSleepTimerDialog = true },
                             onOpenBluetoothControls = { showBluetoothSheet = true },
+                            onOpenAdvancedEq = { showAdvancedEqScreen = true },
                             onToggleFavoriteWebTrack = onToggleFavoriteWebTrack,
                             onAddWebTrackToPlaylist = onOpenWebTrackPlaylistPicker,
                             onDownloadCurrentSong = onDownloadCurrentSong,
@@ -450,6 +478,7 @@ fun StreamHubScreen(
             onToggleEqualizer = onToggleEqualizer,
             onSelectPreset = onSelectEqPreset,
             onBandLevelChanged = onEqBandLevelChanged,
+            onOpenProEqualizer = { showAdvancedEqScreen = true },
             onDismiss = { showEffectsSheet = false },
         )
     }
@@ -534,6 +563,32 @@ fun StreamHubScreen(
             onDismiss = { showQuickCreatePlaylist = false },
         )
     }
+
+    if (showAdvancedEqScreen) {
+        AdvancedEqualizerScreen(
+            settings = uiState.advancedEqSettings,
+            presets = uiState.eqPresets,
+            headphoneProfiles = uiState.headphoneProfiles,
+            telemetry = uiState.dspTelemetry,
+            isWebMusicActive = !uiState.offlinePlayer.isPlaying && (uiState.isMusicPlaying || uiState.selectedTab == AppTab.MUSIC),
+            onDismiss = { showAdvancedEqScreen = false },
+            onUpdateSettings = onUpdateAdvancedEq,
+            onApplyPreset = onApplyEqPreset,
+            onSaveCustomPreset = onSaveCustomEqPreset,
+            onRenameCustomPreset = onRenameCustomEqPreset,
+            onDeleteCustomPreset = onDeleteCustomEqPreset,
+            onRestoreDefaultPresets = onRestoreDefaultEqPresets,
+            onImportPresetsClick = onImportEqPresets,
+            onExportPresetsClick = onExportEqPresets,
+            onSelectHeadphone = onSelectHeadphoneProfile,
+            onClearHeadphone = onClearHeadphoneProfile,
+            onToggleFavoriteHeadphone = onToggleFavoriteHeadphone,
+            onDeleteHeadphone = onDeleteHeadphoneProfile,
+            onCreateCustomHeadphone = onCreateCustomHeadphoneProfile,
+            onImportAutoEqClick = onImportAutoEq,
+            onExportHeadphonesClick = onExportHeadphones,
+        )
+    }
 }
 
 @Composable
@@ -549,11 +604,13 @@ private fun StreamHubTopBar(
     isCurrentWebTrackFavorited: Boolean,
     sleepTimerRemainingSeconds: Int?,
     outputDevice: AudioOutputInfo,
+    advancedEqEnabled: Boolean,
     onReload: () -> Unit,
     onHome: () -> Unit,
     onToggleMusicSidebar: () -> Unit,
     onOpenSleepTimer: () -> Unit,
     onOpenBluetoothControls: () -> Unit,
+    onOpenAdvancedEq: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
     onAddWebTrackToPlaylist: () -> Unit,
     onDownloadCurrentSong: () -> Unit,
@@ -702,8 +759,19 @@ private fun StreamHubTopBar(
                         }
                     }
 
-                    // Bluetooth/Audio Output & Sleep timer icons on Music and Offline tabs
+                    // Pro Equalizer, Bluetooth/Audio Output & Sleep timer icons on Music and Offline tabs
                     if (selectedTab != AppTab.MOVIES && !collapseMusicSecondary) {
+                        IconButton(
+                            onClick = onOpenAdvancedEq,
+                            modifier = Modifier.testTag("pro_equalizer_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Filled.GraphicEq,
+                                contentDescription = stringResource(R.string.action_pro_equalizer),
+                                tint = if (advancedEqEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
                         IconButton(
                             onClick = onOpenBluetoothControls,
                             modifier = Modifier.testTag("bluetooth_controls_button"),
@@ -883,6 +951,20 @@ private fun StreamHubTopBar(
                                         },
                                     )
                                 }
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.action_pro_equalizer)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = Icons.Filled.GraphicEq,
+                                            contentDescription = null,
+                                            tint = if (advancedEqEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        )
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onOpenAdvancedEq()
+                                    },
+                                )
                                 DropdownMenuItem(
                                     text = { Text(stringResource(R.string.action_bluetooth_controls)) },
                                     leadingIcon = {

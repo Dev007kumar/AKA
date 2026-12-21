@@ -195,4 +195,18 @@
     <string name="bt_custom_repeat_off">Repeat Off</string>
     <string name="bt_custom_repeat_all">Repeat All</string>
     <string name="bt_custom_repeat_one">Repeat One</string>
+
+    <string name="action_pro_equalizer">Pro Equalizer</string>
+    <string name="eq_open_pro">Open Pro Equalizer</string>
+    <string name="eq_open_pro_subtitle">10-band graphic, parametric, AutoEQ, bass, dynamics &amp; reverb</string>
+    <string name="eq_preset_saved">Saved preset \"%1$s\"</string>
+    <string name="eq_preset_deleted">Deleted preset</string>
+    <string name="eq_presets_restored">Default presets restored</string>
+    <string name="eq_presets_exported">Exported presets backup</string>
+    <string name="eq_presets_imported">Imported %1$d preset(s)</string>
+    <string name="eq_import_failed">Could not parse file</string>
+    <string name="eq_export_failed">Could not export file</string>
+    <string name="eq_hp_imported">Imported %1$d headphone profile(s)</string>
+    <string name="eq_hp_exported">Exported headphone profiles</string>
+    <string name="eq_hp_saved">Saved profile \"%1$s\"</string>
 </resources>

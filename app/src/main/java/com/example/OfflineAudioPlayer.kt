@@ -62,6 +62,9 @@ class OfflineAudioPlayer(
     private var savedEqPreset = "Flat"
     private var savedEqLevels = mutableMapOf<Int, Int>()
 
+    private val dspProcessor = StreamHubDspAudioProcessor()
+    val dspTelemetry: StateFlow<DspTelemetry> = dspProcessor.telemetry
+
     private val _state = MutableStateFlow(OfflinePlayerState())
     val state: StateFlow<OfflinePlayerState> = _state.asStateFlow()
 
@@ -78,6 +81,7 @@ class OfflineAudioPlayer(
                 enableAudioTrackPlaybackParams: Boolean,
             ): AudioSink {
                 return DefaultAudioSink.Builder(context)
+                    .setAudioProcessors(arrayOf(dspProcessor))
                     .setEnableFloatOutput(false)
                     .setEnableAudioTrackPlaybackParams(false)
                     .build()
@@ -431,6 +435,14 @@ class OfflineAudioPlayer(
         } else {
             PlaybackParameters(clamped, 1.0f)
         }
+    }
+
+    fun applyAdvancedEqSettings(settings: AdvancedEqSettings) {
+        dspProcessor.updateSettings(settings)
+    }
+
+    fun setVisualizerActive(active: Boolean) {
+        dspProcessor.setVisualizerActive(active)
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {

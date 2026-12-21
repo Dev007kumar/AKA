@@ -378,8 +378,73 @@ class WebBridge(
             )
         }
 
+        fun applyDspSettings(webView: WebView?, settingsJson: String) {
+            val escaped = org.json.JSONObject.quote(settingsJson)
+            evaluate(
+                webView,
+                WEB_DSP_JS + "\nwindow.__streamhubDsp && window.__streamhubDsp.applySettings($escaped);",
+            )
+        }
+
+        fun setDspVisualizerActive(webView: WebView?, active: Boolean) {
+            evaluate(
+                webView,
+                "window.__streamhubDsp && window.__streamhubDsp.setVisualizerActive($active);",
+            )
+        }
+
+        fun pollDspTelemetry(webView: WebView?, callback: (DspTelemetry) -> Unit) {
+            if (webView == null) return
+            val run: () -> Unit = {
+                try {
+                    webView.evaluateJavascript(
+                        "(function(){return window.__streamhubDsp && window.__streamhubDsp.getTelemetry ? JSON.stringify(window.__streamhubDsp.getTelemetry()) : '';})();",
+                    ) { raw ->
+                        try {
+                            if (raw.isNullOrBlank() || raw == "null") return@evaluateJavascript
+                            val unwrapped = org.json.JSONTokener(raw).nextValue()
+                            val jsonStr = if (unwrapped is String) unwrapped else raw
+                            if (jsonStr.isBlank()) return@evaluateJavascript
+                            val obj = org.json.JSONObject(jsonStr)
+                            val specArr = obj.optJSONArray("spectrum")
+                            val spec = if (specArr != null) {
+                                List(specArr.length()) { i -> specArr.optDouble(i, 0.0).toFloat().coerceIn(0f, 1f) }
+                            } else emptyList()
+                            val waveArr = obj.optJSONArray("waveform")
+                            val wave = if (waveArr != null) {
+                                List(waveArr.length()) { i -> waveArr.optDouble(i, 0.0).toFloat().coerceIn(-1f, 1f) }
+                            } else emptyList()
+                            callback(
+                                DspTelemetry(
+                                    spectrum = spec,
+                                    waveform = wave,
+                                    bassEnergy = obj.optDouble("bassEnergy", 0.0).toFloat().coerceIn(0f, 1f),
+                                    gainReductionDb = obj.optDouble("gainReductionDb", 0.0).toFloat().coerceIn(-36f, 0f),
+                                    peakDb = obj.optDouble("peakDb", -60.0).toFloat().coerceIn(-60f, 0f),
+                                    sampleRateHz = obj.optInt("sampleRateHz", 44100),
+                                    channelCount = obj.optInt("channelCount", 2),
+                                    isLive = obj.optBoolean("isLive", false),
+                                    webCorsBlocked = obj.optBoolean("webCorsBlocked", false),
+                                ),
+                            )
+                        } catch (_: Throwable) {
+                            // Ignore transient parse errors
+                        }
+                    }
+                } catch (_: Throwable) {
+                    // Ignore if WebView destroyed
+                }
+            }
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                run()
+            } else {
+                webView.post(run)
+            }
+        }
+
         fun injectMusicBridgeScript(webView: WebView?) {
             evaluate(webView, MUSIC_OBSERVER_JS)
+            evaluate(webView, WEB_DSP_JS)
         }
 
         fun injectMoviesBridgeScript(webView: WebView?) {
@@ -2675,6 +2740,451 @@ class WebBridge(
                 document.addEventListener("play", function(ev) {
                     if (ev.target && ev.target.tagName && ev.target.tagName.toLowerCase() === "video") {
                         notifyStart();
+                    }
+                }, true);
+            })();
+        """.trimIndent()
+        private val WEB_DSP_JS = """
+            (function() {
+                if (window.__streamhubDsp) return;
+                var GRAPHIC_FREQS = [31, 62, 125, 250, 500, 1000, 2000, 4000, 8000, 16000];
+                var ctx = null;
+                var sourceMap = new WeakMap();
+                var attachedCount = 0;
+                var preampNode = null;
+                var graphicNodes = [];
+                var dynamicHead = null;
+                var dynamicTail = null;
+                var paramNodes = [];
+                var autoEqNodes = [];
+                var bassTunerSub = null;
+                var bassTunerMid = null;
+                var bassBoostNode = null;
+                var compNode = null;
+                var limNode = null;
+                var splitNode = null;
+                var mergeNode = null;
+                var midSum = null;
+                var sideDiffL = null;
+                var sideDiffR = null;
+                var sideGain = null;
+                var balL = null;
+                var balR = null;
+                var dryGain = null;
+                var wetGain = null;
+                var convolver = null;
+                var analyser = null;
+                var lastIrKey = "";
+                var currentSettings = null;
+                var visualizerActive = false;
+                var corsBlocked = false;
+                var freqBuf = null;
+                var timeBuf = null;
+                var hookedMedia = null;
+
+                function dbToLin(db) {
+                    return Math.pow(10, (db || 0) / 20);
+                }
+
+                function mapFilterType(code) {
+                    var c = String(code || "PK").toUpperCase();
+                    if (c === "LS" || c === "LSC") return "lowshelf";
+                    if (c === "HS" || c === "HSC") return "highshelf";
+                    if (c === "LP" || c === "LPQ") return "lowpass";
+                    if (c === "HP" || c === "HPQ") return "highpass";
+                    if (c === "NO") return "notch";
+                    if (c === "BP") return "bandpass";
+                    return "peaking";
+                }
+
+                function ensureContext() {
+                    if (ctx) {
+                        if (ctx.state === "suspended") {
+                            try { ctx.resume(); } catch (e) {}
+                        }
+                        return ctx;
+                    }
+                    var AC = window.AudioContext || window.webkitAudioContext;
+                    if (!AC) return null;
+                    try {
+                        ctx = new AC();
+                    } catch (e) {
+                        return null;
+                    }
+                    preampNode = ctx.createGain();
+                    graphicNodes = [];
+                    var prev = preampNode;
+                    for (var i = 0; i < GRAPHIC_FREQS.length; i++) {
+                        var biq = ctx.createBiquadFilter();
+                        biq.type = "peaking";
+                        biq.frequency.value = GRAPHIC_FREQS[i];
+                        biq.Q.value = 1.41;
+                        biq.gain.value = 0;
+                        prev.connect(biq);
+                        prev = biq;
+                        graphicNodes.push(biq);
+                    }
+                    dynamicHead = ctx.createGain();
+                    dynamicTail = ctx.createGain();
+                    prev.connect(dynamicHead);
+                    dynamicHead.connect(dynamicTail);
+
+                    bassTunerSub = ctx.createBiquadFilter();
+                    bassTunerSub.type = "lowshelf";
+                    bassTunerSub.gain.value = 0;
+                    bassTunerMid = ctx.createBiquadFilter();
+                    bassTunerMid.type = "peaking";
+                    bassTunerMid.gain.value = 0;
+                    bassBoostNode = ctx.createBiquadFilter();
+                    bassBoostNode.type = "lowshelf";
+                    bassBoostNode.gain.value = 0;
+
+                    compNode = ctx.createDynamicsCompressor();
+                    compNode.threshold.value = 0;
+                    compNode.ratio.value = 1;
+
+                    limNode = ctx.createDynamicsCompressor();
+                    limNode.threshold.value = -1.5;
+                    limNode.knee.value = 0;
+                    limNode.ratio.value = 20;
+                    limNode.attack.value = 0.001;
+                    limNode.release.value = 0.08;
+
+                    // Mid-side stereo matrix + balance
+                    splitNode = ctx.createChannelSplitter(2);
+                    mergeNode = ctx.createChannelMerger(2);
+                    midSum = ctx.createGain();
+                    midSum.gain.value = 0.5;
+                    sideDiffL = ctx.createGain();
+                    sideDiffL.gain.value = 0.5;
+                    sideDiffR = ctx.createGain();
+                    sideDiffR.gain.value = -0.5;
+                    sideGain = ctx.createGain();
+                    sideGain.gain.value = 1.0;
+                    var invSide = ctx.createGain();
+                    invSide.gain.value = -1.0;
+                    balL = ctx.createGain();
+                    balL.gain.value = 1.0;
+                    balR = ctx.createGain();
+                    balR.gain.value = 1.0;
+
+                    splitNode.connect(midSum, 0);
+                    splitNode.connect(midSum, 1);
+                    splitNode.connect(sideDiffL, 0);
+                    splitNode.connect(sideDiffR, 1);
+                    sideDiffL.connect(sideGain);
+                    sideDiffR.connect(sideGain);
+                    sideGain.connect(invSide);
+
+                    midSum.connect(balL);
+                    sideGain.connect(balL);
+                    midSum.connect(balR);
+                    invSide.connect(balR);
+                    balL.connect(mergeNode, 0, 0);
+                    balR.connect(mergeNode, 0, 1);
+
+                    // Reverb parallel bus
+                    dryGain = ctx.createGain();
+                    dryGain.gain.value = 1.0;
+                    wetGain = ctx.createGain();
+                    wetGain.gain.value = 0.0;
+                    convolver = ctx.createConvolver();
+
+                    analyser = ctx.createAnalyser();
+                    analyser.fftSize = 512;
+                    analyser.smoothingTimeConstant = 0.65;
+                    freqBuf = new Uint8Array(analyser.frequencyBinCount);
+                    timeBuf = new Float32Array(analyser.fftSize);
+
+                    dynamicTail.connect(bassTunerSub);
+                    bassTunerSub.connect(bassTunerMid);
+                    bassTunerMid.connect(bassBoostNode);
+                    bassBoostNode.connect(compNode);
+                    compNode.connect(splitNode);
+                    mergeNode.connect(dryGain);
+                    mergeNode.connect(convolver);
+                    convolver.connect(wetGain);
+                    dryGain.connect(limNode);
+                    wetGain.connect(limNode);
+                    limNode.connect(analyser);
+                    analyser.connect(ctx.destination);
+                    return ctx;
+                }
+
+                function rebuildDynamicChain(s) {
+                    if (!ctx || !dynamicHead || !dynamicTail) return;
+                    try { dynamicHead.disconnect(); } catch (e) {}
+                    for (var i = 0; i < paramNodes.length; i++) {
+                        try { paramNodes[i].disconnect(); } catch (e) {}
+                    }
+                    for (var j = 0; j < autoEqNodes.length; j++) {
+                        try { autoEqNodes[j].disconnect(); } catch (e) {}
+                    }
+                    paramNodes = [];
+                    autoEqNodes = [];
+                    var prev = dynamicHead;
+                    if (s && s.enabled) {
+                        var pList = s.parametricFilters || [];
+                        for (var p = 0; p < pList.length; p++) {
+                            var f = pList[p];
+                            if (!f || !f.enabled) continue;
+                            var node = ctx.createBiquadFilter();
+                            node.type = mapFilterType(f.type);
+                            node.frequency.value = Math.max(20, Math.min(20000, f.freq || 1000));
+                            node.Q.value = Math.max(0.1, Math.min(18, f.q || 1.41));
+                            node.gain.value = Math.max(-18, Math.min(18, f.gain || 0));
+                            prev.connect(node);
+                            prev = node;
+                            paramNodes.push(node);
+                        }
+                        if (s.autoEqEnabled && s.autoEqFilters && s.autoEqFilters.length) {
+                            for (var a = 0; a < s.autoEqFilters.length; a++) {
+                                var af = s.autoEqFilters[a];
+                                if (!af || !af.enabled) continue;
+                                var an = ctx.createBiquadFilter();
+                                an.type = mapFilterType(af.type);
+                                an.frequency.value = Math.max(20, Math.min(20000, af.freq || 1000));
+                                an.Q.value = Math.max(0.1, Math.min(18, af.q || 1.41));
+                                an.gain.value = Math.max(-18, Math.min(18, af.gain || 0));
+                                prev.connect(an);
+                                prev = an;
+                                autoEqNodes.push(an);
+                            }
+                        }
+                    }
+                    prev.connect(dynamicTail);
+                }
+
+                function buildImpulseResponse(rv) {
+                    if (!ctx || !convolver) return;
+                    var key = [rv.roomSize, rv.decay, rv.damping].join(":");
+                    if (key === lastIrKey) return;
+                    lastIrKey = key;
+                    var sr = ctx.sampleRate || 44100;
+                    var seconds = Math.max(0.25, Math.min(4.0, 0.35 + rv.roomSize * 1.4 + rv.decay * 1.8));
+                    var len = Math.floor(sr * seconds);
+                    var ir = ctx.createBuffer(2, len, sr);
+                    var damp = Math.max(0.5, 1.5 + rv.damping * 3.5);
+                    for (var ch = 0; ch < 2; ch++) {
+                        var data = ir.getChannelData(ch);
+                        for (var i = 0; i < len; i++) {
+                            var env = Math.pow(1 - i / len, damp);
+                            data[i] = (Math.random() * 2 - 1) * env * 0.6;
+                        }
+                    }
+                    convolver.buffer = ir;
+                }
+
+                function attachMediaElements() {
+                    var c = ensureContext();
+                    if (!c) return;
+                    var list = document.querySelectorAll("audio, video");
+                    for (var i = 0; i < list.length; i++) {
+                        var el = list[i];
+                        if (sourceMap.has(el)) continue;
+                        try {
+                            var srcAttr = el.currentSrc || el.src || "";
+                            if (srcAttr && srcAttr.indexOf("http") === 0) {
+                                try {
+                                    var u = new URL(srcAttr, window.location.href);
+                                    if (u.origin !== window.location.origin && !el.crossOrigin) {
+                                        corsBlocked = true;
+                                        continue;
+                                    }
+                                } catch (e) {}
+                            }
+                            var srcNode = c.createMediaElementSource(el);
+                            srcNode.connect(preampNode);
+                            sourceMap.set(el, srcNode);
+                            attachedCount++;
+                            hookedMedia = el;
+                            corsBlocked = false;
+                        } catch (e) {
+                            corsBlocked = true;
+                        }
+                    }
+                }
+
+                function applyParams() {
+                    if (!currentSettings) return;
+                    var c = ensureContext();
+                    if (!c) return;
+                    var s = currentSettings;
+                    var t = c.currentTime;
+                    if (!s.enabled) {
+                        preampNode.gain.setTargetAtTime(1.0, t, 0.02);
+                        for (var i = 0; i < graphicNodes.length; i++) {
+                            graphicNodes[i].gain.setTargetAtTime(0, t, 0.02);
+                        }
+                        bassTunerSub.gain.setTargetAtTime(0, t, 0.02);
+                        bassTunerMid.gain.setTargetAtTime(0, t, 0.02);
+                        bassBoostNode.gain.setTargetAtTime(0, t, 0.02);
+                        compNode.threshold.setTargetAtTime(0, t, 0.02);
+                        compNode.ratio.setTargetAtTime(1, t, 0.02);
+                        sideGain.gain.setTargetAtTime(1.0, t, 0.02);
+                        balL.gain.setTargetAtTime(1.0, t, 0.02);
+                        balR.gain.setTargetAtTime(1.0, t, 0.02);
+                        dryGain.gain.setTargetAtTime(1.0, t, 0.02);
+                        wetGain.gain.setTargetAtTime(0.0, t, 0.02);
+                        limNode.threshold.setTargetAtTime(0, t, 0.02);
+                        limNode.ratio.setTargetAtTime(1, t, 0.02);
+                        rebuildDynamicChain(s);
+                        return;
+                    }
+                    var totalPre = (s.preampDb || 0) + (s.autoEqEnabled && s.autoEqFilters && s.autoEqFilters.length ? (s.autoEqPreampDb || 0) : 0);
+                    preampNode.gain.setTargetAtTime(dbToLin(totalPre), t, 0.02);
+                    var gBands = s.graphicBandsDb || [];
+                    for (var g = 0; g < graphicNodes.length; g++) {
+                        graphicNodes[g].gain.setTargetAtTime(gBands[g] || 0, t, 0.02);
+                    }
+                    rebuildDynamicChain(s);
+
+                    var bt = s.bassTuner || {};
+                    if (bt.enabled) {
+                        var subG = Math.max(-9, Math.min(9, (bt.subBassDb || 0) + (bt.intensity || 0) * 4));
+                        var midG = Math.max(-9, Math.min(9, (bt.midBassDb || 0) + (bt.intensity || 0) * 2.5));
+                        bassTunerSub.frequency.setTargetAtTime(Math.max(30, Math.min(140, (bt.freq || 80) * 0.72)), t, 0.02);
+                        bassTunerSub.gain.setTargetAtTime(subG, t, 0.02);
+                        bassTunerMid.frequency.setTargetAtTime(bt.freq || 80, t, 0.02);
+                        bassTunerMid.Q.setTargetAtTime(bt.q || 0.9, t, 0.02);
+                        bassTunerMid.gain.setTargetAtTime(midG, t, 0.02);
+                    } else {
+                        bassTunerSub.gain.setTargetAtTime(0, t, 0.02);
+                        bassTunerMid.gain.setTargetAtTime(0, t, 0.02);
+                    }
+
+                    var bb = s.bassBoost || {};
+                    if (bb.enabled) {
+                        bassBoostNode.frequency.setTargetAtTime(bb.freq || 75, t, 0.02);
+                        bassBoostNode.gain.setTargetAtTime((bb.gainDb || 0) * (bb.intensity || 0), t, 0.02);
+                    } else {
+                        bassBoostNode.gain.setTargetAtTime(0, t, 0.02);
+                    }
+
+                    var cp = s.compressor || {};
+                    if (cp.enabled) {
+                        compNode.threshold.setTargetAtTime(cp.thresholdDb != null ? cp.thresholdDb : -18, t, 0.02);
+                        compNode.ratio.setTargetAtTime(Math.max(1, Math.min(20, cp.ratio || 3)), t, 0.02);
+                        compNode.attack.setTargetAtTime(Math.max(0.001, (cp.attackMs || 15) / 1000), t, 0.02);
+                        compNode.release.setTargetAtTime(Math.max(0.02, (cp.releaseMs || 150) / 1000), t, 0.02);
+                        compNode.knee.setTargetAtTime(Math.max(0, Math.min(40, cp.kneeDb || 6)), t, 0.02);
+                    } else {
+                        compNode.threshold.setTargetAtTime(0, t, 0.02);
+                        compNode.ratio.setTargetAtTime(1, t, 0.02);
+                    }
+
+                    var st = s.stereo || {};
+                    var widthVal = st.mode === "MONO" ? 0 : (st.width != null ? st.width : 1);
+                    sideGain.gain.setTargetAtTime(widthVal, t, 0.02);
+                    var bal = st.balance || 0;
+                    balL.gain.setTargetAtTime(Math.min(1, 1 - bal), t, 0.02);
+                    balR.gain.setTargetAtTime(Math.min(1, 1 + bal), t, 0.02);
+
+                    var rv = s.reverb || {};
+                    if (rv.enabled) {
+                        buildImpulseResponse(rv);
+                        dryGain.gain.setTargetAtTime(rv.dry != null ? rv.dry : 0.85, t, 0.03);
+                        wetGain.gain.setTargetAtTime(rv.wet != null ? rv.wet : 0.22, t, 0.03);
+                    } else {
+                        dryGain.gain.setTargetAtTime(1.0, t, 0.03);
+                        wetGain.gain.setTargetAtTime(0.0, t, 0.03);
+                    }
+
+                    var lm = s.limiter || {};
+                    if (lm.enabled) {
+                        limNode.threshold.setTargetAtTime(lm.thresholdDb != null ? lm.thresholdDb : -1.5, t, 0.02);
+                        limNode.ratio.setTargetAtTime(20, t, 0.02);
+                        limNode.release.setTargetAtTime(Math.max(0.01, (lm.releaseMs || 80) / 1000), t, 0.02);
+                    } else {
+                        limNode.threshold.setTargetAtTime(0, t, 0.02);
+                        limNode.ratio.setTargetAtTime(1, t, 0.02);
+                    }
+                }
+
+                window.__streamhubDsp = {
+                    applySettings: function(jsonStr) {
+                        try {
+                            currentSettings = typeof jsonStr === "string" ? JSON.parse(jsonStr) : jsonStr;
+                            attachMediaElements();
+                            applyParams();
+                        } catch (e) {}
+                    },
+                    setVisualizerActive: function(active) {
+                        visualizerActive = !!active;
+                        if (visualizerActive) attachMediaElements();
+                    },
+                    getTelemetry: function() {
+                        if (!analyser || !ctx || corsBlocked || attachedCount === 0) {
+                            return {
+                                spectrum: [],
+                                waveform: [],
+                                bassEnergy: 0,
+                                gainReductionDb: 0,
+                                peakDb: -60,
+                                sampleRateHz: ctx ? ctx.sampleRate : 44100,
+                                channelCount: 2,
+                                isLive: false,
+                                webCorsBlocked: corsBlocked
+                            };
+                        }
+                        var playing = hookedMedia && !hookedMedia.paused && !hookedMedia.ended;
+                        if (!playing) {
+                            return {
+                                spectrum: [],
+                                waveform: [],
+                                bassEnergy: 0,
+                                gainReductionDb: 0,
+                                peakDb: -60,
+                                sampleRateHz: ctx.sampleRate || 44100,
+                                channelCount: 2,
+                                isLive: false,
+                                webCorsBlocked: false
+                            };
+                        }
+                        analyser.getByteFrequencyData(freqBuf);
+                        analyser.getFloatTimeDomainData(timeBuf);
+                        var bins = 48;
+                        var spec = [];
+                        var bassSum = 0;
+                        var bassCount = 0;
+                        var maxBin = freqBuf.length;
+                        for (var b = 0; b < bins; b++) {
+                            var i0 = Math.floor(Math.pow(b / bins, 1.8) * (maxBin - 1));
+                            var i1 = Math.max(i0, Math.floor(Math.pow((b + 1) / bins, 1.8) * (maxBin - 1)));
+                            var peak = 0;
+                            for (var k = i0; k <= i1 && k < maxBin; k++) {
+                                if (freqBuf[k] > peak) peak = freqBuf[k];
+                            }
+                            var norm = peak / 255;
+                            spec.push(norm);
+                            if (b < 9) { bassSum += norm; bassCount++; }
+                        }
+                        var wave = [];
+                        var peakAbs = 0;
+                        var step = Math.max(1, Math.floor(timeBuf.length / 96));
+                        for (var w = 0; w < 96; w++) {
+                            var s = timeBuf[Math.min(timeBuf.length - 1, w * step)] || 0;
+                            if (Math.abs(s) > peakAbs) peakAbs = Math.abs(s);
+                            wave.push(s);
+                        }
+                        var peakDb = peakAbs > 0.00001 ? 20 * Math.log10(peakAbs) : -60;
+                        return {
+                            spectrum: spec,
+                            waveform: wave,
+                            bassEnergy: bassCount > 0 ? bassSum / bassCount : 0,
+                            gainReductionDb: compNode && compNode.reduction ? compNode.reduction : 0,
+                            peakDb: Math.max(-60, Math.min(0, peakDb)),
+                            sampleRateHz: ctx.sampleRate || 44100,
+                            channelCount: 2,
+                            isLive: true,
+                            webCorsBlocked: false
+                        };
+                    }
+                };
+                document.addEventListener("play", function() {
+                    if (currentSettings) {
+                        attachMediaElements();
+                        applyParams();
                     }
                 }, true);
             })();

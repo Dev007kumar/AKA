@@ -36,6 +36,7 @@ import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -439,6 +440,7 @@ fun AudioEffectsSheet(
     onToggleEqualizer: (Boolean) -> Unit,
     onSelectPreset: (String) -> Unit,
     onBandLevelChanged: (Int, Int) -> Unit,
+    onOpenProEqualizer: () -> Unit = {},
     onDismiss: () -> Unit,
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -471,6 +473,24 @@ fun AudioEffectsSheet(
                     style = MaterialTheme.typography.titleMedium,
                     color = MaterialTheme.colorScheme.onSurface,
                 )
+            }
+
+            FilledTonalButton(
+                onClick = {
+                    onDismiss()
+                    onOpenProEqualizer()
+                },
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("open_pro_equalizer_button"),
+            ) {
+                Icon(
+                    imageVector = Icons.Filled.GraphicEq,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.eq_open_pro))
             }
 
             // Playback Speed
