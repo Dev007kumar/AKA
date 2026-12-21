@@ -42,11 +42,13 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.PlaylistAdd
 import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.BluetoothAudio
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.DownloadForOffline
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FileOpen
+import androidx.compose.material.icons.filled.Headphones
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Menu
 import androidx.compose.material.icons.filled.MoreVert
@@ -58,6 +60,7 @@ import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.outlined.Bedtime
 import androidx.compose.material.icons.outlined.DownloadForOffline
 import androidx.compose.material.icons.outlined.FavoriteBorder
+import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.MusicNote
 import androidx.compose.material3.AlertDialog
@@ -120,6 +123,9 @@ data class MainUiState(
     val hasMusicDrawer: Boolean = false,
     val isMusicDrawerOpen: Boolean = false,
     val sleepTimerRemainingSeconds: Int? = null,
+    val outputDevice: AudioOutputInfo = AudioOutputInfo(),
+    val bluetoothSettings: PlaybackBehaviorSettings = PlaybackBehaviorSettings(),
+    val isAudioDucked: Boolean = false,
     val offlineTracks: List<LocalTrack> = emptyList(),
     val downloadItems: List<DownloadQueueItem> = emptyList(),
     val playlists: List<Playlist> = emptyList(),
@@ -172,8 +178,15 @@ fun StreamHubScreen(
     onRemoveOfflineTrack: (LocalTrack) -> Unit,
     onCreatePlaylist: (String) -> Unit,
     onAddTrackToPlaylist: (String, LocalTrack) -> Unit,
+    onUpdateBluetoothSettings: (PlaybackBehaviorSettings) -> Unit,
+    onOpenBluetoothSettings: () -> Unit,
+    onActiveTogglePlayPause: () -> Unit,
+    onActivePrevious: () -> Unit,
+    onActiveNext: () -> Unit,
+    onActiveSeekBy: (Long) -> Unit,
 ) {
     var showSleepTimerDialog by remember { mutableStateOf(false) }
+    var showBluetoothSheet by remember { mutableStateOf(false) }
     var showNowPlayingSheet by remember { mutableStateOf(false) }
     var showUpNextSheet by remember { mutableStateOf(false) }
     var showEffectsSheet by remember { mutableStateOf(false) }
@@ -267,10 +280,12 @@ fun StreamHubScreen(
                             isMovieVideoPlaying = uiState.isMovieVideoPlaying,
                             isCurrentWebTrackFavorited = uiState.isCurrentWebTrackFavorited,
                             sleepTimerRemainingSeconds = uiState.sleepTimerRemainingSeconds,
+                            outputDevice = uiState.outputDevice,
                             onReload = onReloadActive,
                             onHome = onHomeActive,
                             onToggleMusicSidebar = onToggleMusicSidebar,
                             onOpenSleepTimer = { showSleepTimerDialog = true },
+                            onOpenBluetoothControls = { showBluetoothSheet = true },
                             onToggleFavoriteWebTrack = onToggleFavoriteWebTrack,
                             onAddWebTrackToPlaylist = onOpenWebTrackPlaylistPicker,
                             onDownloadCurrentSong = onDownloadCurrentSong,
@@ -439,6 +454,38 @@ fun StreamHubScreen(
         )
     }
 
+    if (showBluetoothSheet) {
+        val isOfflineActive = uiState.offlinePlayer.isPlaying ||
+            (!uiState.isMusicPlaying && uiState.offlinePlayer.currentTrack != null && uiState.selectedTab == AppTab.OFFLINE)
+        val sheetTitle = if (isOfflineActive) {
+            uiState.offlinePlayer.currentTrack?.title.orEmpty()
+        } else {
+            uiState.currentTrackTitle.ifBlank { uiState.offlinePlayer.currentTrack?.title.orEmpty() }
+        }
+        val sheetArtist = if (isOfflineActive) {
+            uiState.offlinePlayer.currentTrack?.artist.orEmpty()
+        } else {
+            uiState.currentTrackArtist.ifBlank { uiState.offlinePlayer.currentTrack?.artist.orEmpty() }
+        }
+        BluetoothControlsSheet(
+            outputInfo = uiState.outputDevice,
+            settings = uiState.bluetoothSettings,
+            isPlaying = uiState.isMusicPlaying || uiState.offlinePlayer.isPlaying,
+            hasActiveTrack = sheetTitle.isNotBlank(),
+            trackTitle = sheetTitle,
+            trackArtist = sheetArtist,
+            isDucked = uiState.isAudioDucked,
+            onDismiss = { showBluetoothSheet = false },
+            onTogglePlayPause = onActiveTogglePlayPause,
+            onPrevious = onActivePrevious,
+            onNext = onActiveNext,
+            onRewind10 = { onActiveSeekBy(-10_000L) },
+            onForward10 = { onActiveSeekBy(10_000L) },
+            onUpdateSettings = onUpdateBluetoothSettings,
+            onOpenBluetoothSettings = onOpenBluetoothSettings,
+        )
+    }
+
     editTrackTarget?.let { target ->
         EditTrackMetadataDialog(
             track = target,
@@ -501,10 +548,12 @@ private fun StreamHubTopBar(
     isMovieVideoPlaying: Boolean,
     isCurrentWebTrackFavorited: Boolean,
     sleepTimerRemainingSeconds: Int?,
+    outputDevice: AudioOutputInfo,
     onReload: () -> Unit,
     onHome: () -> Unit,
     onToggleMusicSidebar: () -> Unit,
     onOpenSleepTimer: () -> Unit,
+    onOpenBluetoothControls: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
     onAddWebTrackToPlaylist: () -> Unit,
     onDownloadCurrentSong: () -> Unit,
@@ -653,8 +702,27 @@ private fun StreamHubTopBar(
                         }
                     }
 
-                    // Sleep timer badge/icon on Music, Offline, and Playlists tabs (moved into overflow on very narrow Music bar)
+                    // Bluetooth/Audio Output & Sleep timer icons on Music and Offline tabs
                     if (selectedTab != AppTab.MOVIES && !collapseMusicSecondary) {
+                        IconButton(
+                            onClick = onOpenBluetoothControls,
+                            modifier = Modifier.testTag("bluetooth_controls_button"),
+                        ) {
+                            Icon(
+                                imageVector = when (outputDevice.kind) {
+                                    AudioOutputKind.BLUETOOTH -> Icons.Filled.BluetoothAudio
+                                    AudioOutputKind.WIRED, AudioOutputKind.USB -> Icons.Filled.Headphones
+                                    AudioOutputKind.SPEAKER -> Icons.Outlined.Headphones
+                                },
+                                contentDescription = stringResource(R.string.action_bluetooth_controls),
+                                tint = when {
+                                    outputDevice.isBluetooth -> MaterialTheme.colorScheme.primary
+                                    outputDevice.isExternal -> MaterialTheme.colorScheme.secondary
+                                    else -> MaterialTheme.colorScheme.onSurfaceVariant
+                                },
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
                         if (sleepTimerRemainingSeconds != null) {
                             Surface(
                                 onClick = onOpenSleepTimer,
@@ -782,12 +850,15 @@ private fun StreamHubTopBar(
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(22.dp),
                                     )
-                                    if (sleepTimerRemainingSeconds != null) {
+                                    if (sleepTimerRemainingSeconds != null || outputDevice.isBluetooth) {
                                         Box(
                                             modifier = Modifier
                                                 .size(7.dp)
                                                 .clip(CircleShape)
-                                                .background(MaterialTheme.colorScheme.secondary)
+                                                .background(
+                                                    if (outputDevice.isBluetooth) MaterialTheme.colorScheme.primary
+                                                    else MaterialTheme.colorScheme.secondary,
+                                                )
                                                 .align(Alignment.TopEnd),
                                         )
                                     }
@@ -812,6 +883,19 @@ private fun StreamHubTopBar(
                                         },
                                     )
                                 }
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(R.string.action_bluetooth_controls)) },
+                                    leadingIcon = {
+                                        Icon(
+                                            imageVector = if (outputDevice.isBluetooth) Icons.Filled.BluetoothAudio else Icons.Outlined.Headphones,
+                                            contentDescription = null,
+                                        )
+                                    },
+                                    onClick = {
+                                        overflowExpanded = false
+                                        onOpenBluetoothControls()
+                                    },
+                                )
                                 DropdownMenuItem(
                                     text = {
                                         Text(

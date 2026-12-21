@@ -14,16 +14,25 @@ import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.media.AudioAttributes
+import android.media.AudioDeviceCallback
+import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
+import android.os.Bundle
+import android.os.Handler
 import android.os.IBinder
+import android.os.Looper
 import android.os.PowerManager
+import android.os.SystemClock
+import android.support.v4.media.MediaDescriptionCompat
 import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import android.util.Base64
+import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
 import androidx.core.content.ContextCompat
@@ -62,6 +71,9 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         fun onCommandNext()
         fun onCommandPrevious()
         fun onCommandSeekTo(positionMs: Long)
+        fun onCommandSeekBy(deltaMs: Long) {}
+        fun onCommandSetVolume(volume: Float) {}
+        fun onBluetoothAutoResumed(deviceName: String) {}
         fun onSleepTimerExpired()
         fun onOfflinePlaybackError(message: String)
         fun onOfflinePlaybackStarted()
@@ -73,6 +85,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     private val binder = LocalBinder()
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler = Handler(Looper.getMainLooper())
 
     private lateinit var mediaSession: MediaSessionCompat
     private lateinit var audioManager: AudioManager
@@ -80,12 +93,36 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     private lateinit var offlinePlayer: OfflineAudioPlayer
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
     private var audioFocusRequest: AudioFocusRequest? = null
 
     private var commandListener: PlaybackCommandListener? = null
     private var hasAudioFocus = false
     private var resumeOnFocusGain = false
     private var isForegroundActive = false
+    private var pausedByDisconnectAtMs: Long = 0L
+    private var lastPlaybackStatePushMs: Long = 0L
+    private var lastPushedState: Int = -1
+    private var lastPushedSource: PlaybackSource = PlaybackSource.NONE
+    private var lastQueueSignature: String = ""
+
+    // Multi-tap headset button state
+    private var headsetTapCount = 0
+    private val headsetTapRunnable = Runnable {
+        val taps = headsetTapCount
+        headsetTapCount = 0
+        when (taps) {
+            1 -> {
+                resumeOnFocusGain = false
+                if (!isAnythingPlaying()) {
+                    requestAudioFocus()
+                }
+                dispatchToggle()
+            }
+            2 -> dispatchNext()
+            in 3..Int.MAX_VALUE -> dispatchPrevious()
+        }
+    }
 
     private var currentArtworkKey: String = ""
     private var currentArtworkBitmap: Bitmap? = null
@@ -101,15 +138,45 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     private val _sleepTimerRemainingSeconds = MutableStateFlow<Int?>(null)
     val sleepTimerRemainingSeconds: StateFlow<Int?> = _sleepTimerRemainingSeconds.asStateFlow()
 
+    private val _outputDevice = MutableStateFlow(AudioOutputInfo())
+    val outputDevice: StateFlow<AudioOutputInfo> = _outputDevice.asStateFlow()
+
+    private val _behaviorSettings = MutableStateFlow(PlaybackBehaviorSettings())
+    val behaviorSettings: StateFlow<PlaybackBehaviorSettings> = _behaviorSettings.asStateFlow()
+
+    private val _isDucked = MutableStateFlow(false)
+    val isDucked: StateFlow<Boolean> = _isDucked.asStateFlow()
+
     val offlinePlayerState: StateFlow<OfflinePlayerState>
         get() = offlinePlayer.state
+
+    private val audioDeviceCallback = object : AudioDeviceCallback() {
+        override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
+            val previous = _outputDevice.value
+            val current = detectBestOutputDevice()
+            _outputDevice.value = current
+            if (current.isExternal && !previous.isExternal) {
+                maybeAutoResumeOnReconnect(current)
+            }
+            syncPlaybackStateNow()
+        }
+
+        override fun onAudioDevicesRemoved(removedDevices: Array<out AudioDeviceInfo>?) {
+            val previous = _outputDevice.value
+            val current = detectBestOutputDevice()
+            _outputDevice.value = current
+            if (previous.isExternal && !current.isExternal && _behaviorSettings.value.pauseOnDisconnect) {
+                handleAudioDisconnect()
+            }
+            syncPlaybackStateNow()
+        }
+    }
 
     private val becomingNoisyReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             if (intent?.action == AudioManager.ACTION_AUDIO_BECOMING_NOISY) {
-                resumeOnFocusGain = false
-                if (isAnythingPlaying()) {
-                    dispatchPause()
+                if (_behaviorSettings.value.pauseOnDisconnect) {
+                    handleAudioDisconnect()
                 }
             }
         }
@@ -119,14 +186,25 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         when (focusChange) {
             AudioManager.AUDIOFOCUS_GAIN -> {
                 hasAudioFocus = true
+                if (_isDucked.value) {
+                    applyDucking(false)
+                }
                 if (resumeOnFocusGain) {
                     resumeOnFocusGain = false
                     dispatchPlay()
                 }
             }
 
-            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT,
             AudioManager.AUDIOFOCUS_LOSS_TRANSIENT_CAN_DUCK -> {
+                if (_behaviorSettings.value.smoothDucking && isAnythingPlaying()) {
+                    applyDucking(true)
+                } else if (isAnythingPlaying()) {
+                    resumeOnFocusGain = true
+                    dispatchPause()
+                }
+            }
+
+            AudioManager.AUDIOFOCUS_LOSS_TRANSIENT -> {
                 if (isAnythingPlaying()) {
                     resumeOnFocusGain = true
                     dispatchPause()
@@ -136,6 +214,10 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             AudioManager.AUDIOFOCUS_LOSS -> {
                 hasAudioFocus = false
                 resumeOnFocusGain = false
+                pausedByDisconnectAtMs = 0L
+                if (_isDucked.value) {
+                    applyDucking(false)
+                }
                 if (isAnythingPlaying()) {
                     dispatchPause()
                 }
@@ -157,6 +239,23 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             setReferenceCounted(false)
         }
 
+        val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+        if (wifiManager != null) {
+            val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+            } else {
+                @Suppress("DEPRECATION")
+                WifiManager.WIFI_MODE_FULL_HIGH_PERF
+            }
+            wifiLock = wifiManager.createWifiLock(mode, "StreamHub::MusicWifiLock").apply {
+                setReferenceCounted(false)
+            }
+        }
+
+        _behaviorSettings.value = loadBehaviorSettings()
+        _outputDevice.value = detectBestOutputDevice()
+        audioManager.registerAudioDeviceCallback(audioDeviceCallback, mainHandler)
+
         createNotificationChannel()
         initMediaSession()
 
@@ -175,15 +274,18 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             MediaButtonReceiver.handleIntent(mediaSession, intent)
             when (intent.action) {
                 ACTION_PLAY -> {
+                    pausedByDisconnectAtMs = 0L
                     resumeOnFocusGain = false
                     requestAudioFocus()
                     dispatchPlay()
                 }
                 ACTION_PAUSE -> {
+                    pausedByDisconnectAtMs = 0L
                     resumeOnFocusGain = false
                     dispatchPause()
                 }
                 ACTION_TOGGLE -> {
+                    pausedByDisconnectAtMs = 0L
                     resumeOnFocusGain = false
                     if (!isAnythingPlaying()) {
                         requestAudioFocus()
@@ -192,15 +294,54 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
                 }
                 ACTION_NEXT -> dispatchNext()
                 ACTION_PREVIOUS -> dispatchPrevious()
+                ACTION_REWIND -> dispatchSeekBy(-SEEK_STEP_MS)
+                ACTION_FAST_FORWARD -> dispatchSeekBy(SEEK_STEP_MS)
                 ACTION_STOP -> stopPlaybackAndNotification()
             }
         }
         return START_NOT_STICKY
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        // Keep playing smoothly in the background if audio is active
+        if (!isAnythingPlaying() && pausedByDisconnectAtMs == 0L) {
+            stopPlaybackAndNotification()
+            stopSelf()
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     fun setCommandListener(listener: PlaybackCommandListener?) {
         commandListener = listener
     }
+
+    fun updateBehaviorSettings(settings: PlaybackBehaviorSettings) {
+        _behaviorSettings.value = settings
+        saveBehaviorSettings(settings)
+        if (!settings.smoothDucking && _isDucked.value) {
+            applyDucking(false)
+        }
+        if (!settings.autoResumeOnReconnect) {
+            pausedByDisconnectAtMs = 0L
+        }
+    }
+
+    fun hasActiveWebPlaybackSession(): Boolean =
+        _activeSource.value == PlaybackSource.WEB_MUSIC &&
+            (_trackState.value.isPlaying || _trackState.value.title.isNotBlank() || pausedByDisconnectAtMs > 0L)
+
+    fun toggleActivePlayPause() {
+        pausedByDisconnectAtMs = 0L
+        resumeOnFocusGain = false
+        if (!isAnythingPlaying()) {
+            requestAudioFocus()
+        }
+        dispatchToggle()
+    }
+
+    fun skipActiveNext() = dispatchNext()
+    fun skipActivePrevious() = dispatchPrevious()
+    fun seekActiveBy(deltaMs: Long) = dispatchSeekBy(deltaMs)
 
     // ---- Offline playback API ----
 
@@ -255,10 +396,12 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     fun toggleShuffle() {
         offlinePlayer.toggleShuffle()
+        syncPlaybackStateNow()
     }
 
     fun cycleRepeatMode() {
         offlinePlayer.cycleRepeatMode()
+        syncPlaybackStateNow()
     }
 
     fun playOfflineNext(track: LocalTrack) {
@@ -353,7 +496,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             positionMs = positionMs,
             durationMs = if (durationMs > 0) durationMs else _trackState.value.durationMs,
         )
-        updatePlaybackStateCompat()
+        updatePlaybackStateCompat(force = false)
     }
 
     override fun onOfflineError(message: String) {
@@ -399,7 +542,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             positionMs = positionMs,
             durationMs = if (durationMs > 0) durationMs else _trackState.value.durationMs,
         )
-        updatePlaybackStateCompat()
+        updatePlaybackStateCompat(force = false)
     }
 
     /**
@@ -449,14 +592,21 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     }
 
     fun stopPlaybackAndNotification() {
+        mainHandler.removeCallbacks(headsetTapRunnable)
+        headsetTapCount = 0
+        pausedByDisconnectAtMs = 0L
         resumeOnFocusGain = false
+        if (_isDucked.value) {
+            applyDucking(false)
+        }
         cancelSleepTimer()
         abandonAudioFocus()
         releaseWakeLock()
+        releaseWifiLock()
         offlinePlayer.stop()
         commandListener?.onCommandPause()
         _trackState.value = _trackState.value.copy(isPlaying = false)
-        mediaSession.isActive = false
+        mediaSession.isActive = _outputDevice.value.isBluetooth
         if (isForegroundActive) {
             ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_REMOVE)
             isForegroundActive = false
@@ -515,6 +665,49 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         } else {
             commandListener?.onCommandSeekTo(pos)
         }
+        syncPlaybackStateNow()
+    }
+
+    private fun dispatchSeekBy(deltaMs: Long) {
+        if (_activeSource.value == PlaybackSource.OFFLINE) {
+            offlinePlayer.seekBy(deltaMs)
+        } else {
+            commandListener?.onCommandSeekBy(deltaMs)
+        }
+        syncPlaybackStateNow()
+    }
+
+    private fun applyDucking(ducked: Boolean) {
+        _isDucked.value = ducked
+        val targetVol = if (ducked) DUCK_VOLUME else 1.0f
+        offlinePlayer.setTargetVolume(targetVol, if (ducked) 180L else 280L)
+        commandListener?.onCommandSetVolume(targetVol)
+    }
+
+    private fun handleAudioDisconnect() {
+        resumeOnFocusGain = false
+        if (isAnythingPlaying()) {
+            pausedByDisconnectAtMs = SystemClock.elapsedRealtime()
+            dispatchPause()
+        }
+    }
+
+    private fun maybeAutoResumeOnReconnect(newDevice: AudioOutputInfo) {
+        if (!_behaviorSettings.value.autoResumeOnReconnect) return
+        if (isAnythingPlaying()) return
+        val disconnectTime = pausedByDisconnectAtMs
+        if (disconnectTime <= 0L) return
+        val elapsed = SystemClock.elapsedRealtime() - disconnectTime
+        pausedByDisconnectAtMs = 0L
+        if (elapsed in 0L..AUTO_RESUME_WINDOW_MS) {
+            requestAudioFocus()
+            dispatchPlay()
+            val label = newDevice.deviceName.ifBlank {
+                if (newDevice.isBluetooth) getString(R.string.bt_output_bluetooth)
+                else getString(R.string.bt_output_wired)
+            }
+            commandListener?.onBluetoothAutoResumed(label)
+        }
     }
 
     private fun applyPlaybackSideEffects(isPlaying: Boolean) {
@@ -522,16 +715,23 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         _trackState.value = _trackState.value.copy(isPlaying = isPlaying)
 
         if (isPlaying) {
+            pausedByDisconnectAtMs = 0L
             if (!hasAudioFocus) {
                 requestAudioFocus()
             }
             acquireWakeLock()
+            if (_activeSource.value == PlaybackSource.WEB_MUSIC) {
+                acquireWifiLock()
+            } else {
+                releaseWifiLock()
+            }
             if (!isForegroundActive || !previous) {
                 promoteToForeground()
             }
         } else {
             releaseWakeLock()
-            if (!resumeOnFocusGain) {
+            releaseWifiLock()
+            if (!resumeOnFocusGain && !_isDucked.value) {
                 abandonAudioFocus()
             }
         }
@@ -542,13 +742,27 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         mediaSession = MediaSessionCompat(this, "StreamHubMediaSession").apply {
             setCallback(
                 object : MediaSessionCompat.Callback() {
+                    override fun onMediaButtonEvent(mediaButtonEvent: Intent?): Boolean {
+                        val keyEvent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                            mediaButtonEvent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT, KeyEvent::class.java)
+                        } else {
+                            @Suppress("DEPRECATION")
+                            mediaButtonEvent?.getParcelableExtra(Intent.EXTRA_KEY_EVENT)
+                        } ?: return super.onMediaButtonEvent(mediaButtonEvent)
+
+                        if (keyEvent.action != KeyEvent.ACTION_DOWN) return true
+                        return handleMediaKeyEvent(keyEvent)
+                    }
+
                     override fun onPlay() {
+                        pausedByDisconnectAtMs = 0L
                         resumeOnFocusGain = false
                         requestAudioFocus()
                         dispatchPlay()
                     }
 
                     override fun onPause() {
+                        pausedByDisconnectAtMs = 0L
                         resumeOnFocusGain = false
                         dispatchPause()
                     }
@@ -557,24 +771,110 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
                     override fun onSkipToPrevious() = dispatchPrevious()
 
+                    override fun onFastForward() = dispatchSeekBy(SEEK_STEP_MS)
+
+                    override fun onRewind() = dispatchSeekBy(-SEEK_STEP_MS)
+
                     override fun onStop() = stopPlaybackAndNotification()
 
                     override fun onSeekTo(pos: Long) = dispatchSeekTo(pos)
+
+                    override fun onSkipToQueueItem(id: Long) {
+                        if (_activeSource.value == PlaybackSource.OFFLINE) {
+                            jumpToOfflineQueueIndex(id.toInt())
+                        }
+                    }
+
+                    override fun onCustomAction(action: String?, extras: Bundle?) {
+                        when (action) {
+                            CUSTOM_ACTION_SHUFFLE -> if (_activeSource.value == PlaybackSource.OFFLINE) {
+                                toggleShuffle()
+                            }
+                            CUSTOM_ACTION_REPEAT -> if (_activeSource.value == PlaybackSource.OFFLINE) {
+                                cycleRepeatMode()
+                            }
+                        }
+                    }
                 },
             )
+            @Suppress("DEPRECATION")
             setFlags(
                 MediaSessionCompat.FLAG_HANDLES_MEDIA_BUTTONS or
-                    MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS,
+                    MediaSessionCompat.FLAG_HANDLES_TRANSPORT_CONTROLS or
+                    MediaSessionCompat.FLAG_HANDLES_QUEUE_COMMANDS,
             )
             isActive = true
         }
         updateMetadataCompat()
-        updatePlaybackStateCompat()
+        updatePlaybackStateCompat(force = true)
+    }
+
+    private fun handleMediaKeyEvent(event: KeyEvent): Boolean {
+        return when (event.keyCode) {
+            KeyEvent.KEYCODE_HEADSETHOOK,
+            KeyEvent.KEYCODE_MEDIA_PLAY_PAUSE -> {
+                if (event.repeatCount > 0) return true
+                if (!_behaviorSettings.value.multiTapControls) {
+                    toggleActivePlayPause()
+                } else {
+                    headsetTapCount++
+                    mainHandler.removeCallbacks(headsetTapRunnable)
+                    mainHandler.postDelayed(headsetTapRunnable, MULTI_TAP_WINDOW_MS)
+                }
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PLAY -> {
+                if (event.repeatCount == 0) {
+                    pausedByDisconnectAtMs = 0L
+                    resumeOnFocusGain = false
+                    requestAudioFocus()
+                    dispatchPlay()
+                }
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PAUSE -> {
+                if (event.repeatCount == 0) {
+                    pausedByDisconnectAtMs = 0L
+                    resumeOnFocusGain = false
+                    dispatchPause()
+                }
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_NEXT -> {
+                if (event.repeatCount == 0) dispatchNext()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_PREVIOUS -> {
+                if (event.repeatCount == 0) dispatchPrevious()
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_FAST_FORWARD -> {
+                dispatchSeekBy(SEEK_STEP_MS)
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_REWIND -> {
+                dispatchSeekBy(-SEEK_STEP_MS)
+                true
+            }
+            KeyEvent.KEYCODE_MEDIA_STOP -> {
+                stopPlaybackAndNotification()
+                true
+            }
+            else -> false
+        }
+    }
+
+    private fun syncPlaybackStateNow() {
+        updatePlaybackStateCompat(force = true)
+        if (isForegroundActive) {
+            notificationManager.notify(NOTIFICATION_ID, buildNotification())
+        }
     }
 
     private fun syncMediaSessionAndNotification() {
         updateMetadataCompat()
-        updatePlaybackStateCompat()
+        updateQueueCompat()
+        updatePlaybackStateCompat(force = true)
         if (isForegroundActive) {
             notificationManager.notify(NOTIFICATION_ID, buildNotification())
         }
@@ -593,6 +893,13 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             )
             .putString(MediaMetadataCompat.METADATA_KEY_ALBUM, state.album)
             .putLong(MediaMetadataCompat.METADATA_KEY_DURATION, state.durationMs)
+        if (_activeSource.value == PlaybackSource.OFFLINE) {
+            val offline = offlinePlayer.state.value
+            if (offline.queue.isNotEmpty() && offline.currentIndex >= 0) {
+                builder.putLong(MediaMetadataCompat.METADATA_KEY_TRACK_NUMBER, (offline.currentIndex + 1).toLong())
+                builder.putLong(MediaMetadataCompat.METADATA_KEY_NUM_TRACKS, offline.queue.size.toLong())
+            }
+        }
         currentArtworkBitmap?.let { bmp ->
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, bmp)
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, bmp)
@@ -600,28 +907,96 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         mediaSession.setMetadata(builder.build())
     }
 
-    private fun updatePlaybackStateCompat() {
-        val state = _trackState.value
-        val playbackState = if (state.isPlaying) {
-            PlaybackStateCompat.STATE_PLAYING
-        } else {
-            PlaybackStateCompat.STATE_PAUSED
+    private fun updateQueueCompat() {
+        if (_activeSource.value != PlaybackSource.OFFLINE) {
+            if (lastQueueSignature.isNotEmpty()) {
+                lastQueueSignature = ""
+                mediaSession.setQueue(emptyList())
+                mediaSession.setQueueTitle(null)
+            }
+            return
         }
-        val actions = PlaybackStateCompat.ACTION_PLAY or
+        val queue = offlinePlayer.state.value.queue
+        val signature = queue.joinToString("|") { it.id }
+        if (signature == lastQueueSignature) return
+        lastQueueSignature = signature
+        val items = queue.take(40).mapIndexed { index, track ->
+            val desc = MediaDescriptionCompat.Builder()
+                .setMediaId(track.id)
+                .setTitle(track.title)
+                .setSubtitle(track.artist)
+                .build()
+            MediaSessionCompat.QueueItem(desc, index.toLong())
+        }
+        mediaSession.setQueue(items)
+        mediaSession.setQueueTitle(getString(R.string.action_up_next))
+    }
+
+    private fun updatePlaybackStateCompat(force: Boolean = false) {
+        val state = _trackState.value
+        val playbackState = when {
+            _activeSource.value == PlaybackSource.OFFLINE && offlinePlayer.state.value.isBuffering ->
+                PlaybackStateCompat.STATE_BUFFERING
+            state.isPlaying -> PlaybackStateCompat.STATE_PLAYING
+            else -> PlaybackStateCompat.STATE_PAUSED
+        }
+        val now = SystemClock.elapsedRealtime()
+        val stateChanged = playbackState != lastPushedState || _activeSource.value != lastPushedSource
+        if (!force && !stateChanged && (now - lastPlaybackStatePushMs) < AVRCP_POSITION_PUSH_INTERVAL_MS) {
+            return
+        }
+        lastPlaybackStatePushMs = now
+        lastPushedState = playbackState
+        lastPushedSource = _activeSource.value
+
+        var actions = PlaybackStateCompat.ACTION_PLAY or
             PlaybackStateCompat.ACTION_PAUSE or
             PlaybackStateCompat.ACTION_PLAY_PAUSE or
             PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
             PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
+            PlaybackStateCompat.ACTION_FAST_FORWARD or
+            PlaybackStateCompat.ACTION_REWIND or
             PlaybackStateCompat.ACTION_STOP or
             PlaybackStateCompat.ACTION_SEEK_TO
 
-        mediaSession.setPlaybackState(
-            PlaybackStateCompat.Builder()
-                .setActions(actions)
-                .setState(playbackState, state.positionMs, if (state.isPlaying) 1.0f else 0f)
-                .build(),
-        )
-        mediaSession.isActive = state.isPlaying || state.title.isNotBlank()
+        val pbBuilder = PlaybackStateCompat.Builder()
+        if (_activeSource.value == PlaybackSource.OFFLINE) {
+            actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM
+            val offline = offlinePlayer.state.value
+            pbBuilder.addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    CUSTOM_ACTION_SHUFFLE,
+                    getString(if (offline.shuffleEnabled) R.string.bt_custom_shuffle_on else R.string.bt_custom_shuffle_off),
+                    R.drawable.ic_shuffle,
+                ).build(),
+            )
+            val repeatLabel = when (offline.repeatMode) {
+                RepeatMode.OFF -> R.string.bt_custom_repeat_off
+                RepeatMode.ALL -> R.string.bt_custom_repeat_all
+                RepeatMode.ONE -> R.string.bt_custom_repeat_one
+            }
+            pbBuilder.addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    CUSTOM_ACTION_REPEAT,
+                    getString(repeatLabel),
+                    if (offline.repeatMode == RepeatMode.ONE) R.drawable.ic_repeat_one else R.drawable.ic_repeat,
+                ).build(),
+            )
+            if (offline.currentIndex >= 0) {
+                pbBuilder.setActiveQueueItemId(offline.currentIndex.toLong())
+            }
+        }
+
+        val speed = when {
+            !state.isPlaying -> 0f
+            _activeSource.value == PlaybackSource.OFFLINE -> offlinePlayer.state.value.playbackSpeed
+            else -> 1.0f
+        }
+        pbBuilder
+            .setActions(actions)
+            .setState(playbackState, state.positionMs, speed)
+        mediaSession.setPlaybackState(pbBuilder.build())
+        mediaSession.isActive = state.isPlaying || state.title.isNotBlank() || _outputDevice.value.isBluetooth
     }
 
     private fun promoteToForeground() {
@@ -801,6 +1176,89 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         }
     }
 
+    private fun acquireWifiLock() {
+        val wl = wifiLock ?: return
+        try {
+            if (!wl.isHeld) {
+                wl.acquire()
+            }
+        } catch (_: Exception) {
+            // Safe fallback
+        }
+    }
+
+    private fun releaseWifiLock() {
+        val wl = wifiLock ?: return
+        try {
+            if (wl.isHeld) {
+                wl.release()
+            }
+        } catch (_: Exception) {
+            // Safe fallback
+        }
+    }
+
+    private fun detectBestOutputDevice(): AudioOutputInfo {
+        return try {
+            val devices = audioManager.getDevices(AudioManager.GET_DEVICES_OUTPUTS)
+            var bestKind = AudioOutputKind.SPEAKER
+            var bestName = ""
+            var bestPriority = 0
+            for (d in devices) {
+                val type = d.type
+                val (kind, priority) = when {
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                        type == AudioDeviceInfo.TYPE_BLE_BROADCAST -> AudioOutputKind.BLUETOOTH to 110
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.S &&
+                        (type == AudioDeviceInfo.TYPE_BLE_HEADSET || type == AudioDeviceInfo.TYPE_BLE_SPEAKER) ->
+                        AudioOutputKind.BLUETOOTH to 110
+                    type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP -> AudioOutputKind.BLUETOOTH to 100
+                    type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO -> AudioOutputKind.BLUETOOTH to 80
+                    type == AudioDeviceInfo.TYPE_WIRED_HEADSET ||
+                        type == AudioDeviceInfo.TYPE_WIRED_HEADPHONES -> AudioOutputKind.WIRED to 70
+                    Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+                        type == AudioDeviceInfo.TYPE_USB_HEADSET -> AudioOutputKind.USB to 65
+                    type == AudioDeviceInfo.TYPE_USB_DEVICE -> AudioOutputKind.USB to 60
+                    else -> AudioOutputKind.SPEAKER to 0
+                }
+                if (priority > bestPriority) {
+                    bestPriority = priority
+                    bestKind = kind
+                    bestName = if (kind == AudioOutputKind.BLUETOOTH || kind == AudioOutputKind.USB) {
+                        d.productName?.toString()?.trim().orEmpty()
+                            .takeUnless { it.equals(Build.MODEL, ignoreCase = true) }
+                            .orEmpty()
+                    } else {
+                        ""
+                    }
+                }
+            }
+            AudioOutputInfo(kind = bestKind, deviceName = bestName)
+        } catch (_: Exception) {
+            AudioOutputInfo()
+        }
+    }
+
+    private fun loadBehaviorSettings(): PlaybackBehaviorSettings {
+        val p = getSharedPreferences(BT_PREFS_NAME, Context.MODE_PRIVATE)
+        return PlaybackBehaviorSettings(
+            pauseOnDisconnect = p.getBoolean(KEY_PAUSE_DISCONNECT, true),
+            autoResumeOnReconnect = p.getBoolean(KEY_AUTO_RESUME_RECONNECT, true),
+            smoothDucking = p.getBoolean(KEY_SMOOTH_DUCKING, true),
+            multiTapControls = p.getBoolean(KEY_MULTITAP_CONTROLS, true),
+        )
+    }
+
+    private fun saveBehaviorSettings(settings: PlaybackBehaviorSettings) {
+        getSharedPreferences(BT_PREFS_NAME, Context.MODE_PRIVATE)
+            .edit()
+            .putBoolean(KEY_PAUSE_DISCONNECT, settings.pauseOnDisconnect)
+            .putBoolean(KEY_AUTO_RESUME_RECONNECT, settings.autoResumeOnReconnect)
+            .putBoolean(KEY_SMOOTH_DUCKING, settings.smoothDucking)
+            .putBoolean(KEY_MULTITAP_CONTROLS, settings.multiTapControls)
+            .apply()
+    }
+
     private fun loadArtwork(source: String) {
         currentArtworkKey = source
         artworkJob?.cancel()
@@ -850,11 +1308,18 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     override fun onDestroy() {
         super.onDestroy()
+        mainHandler.removeCallbacks(headsetTapRunnable)
         cancelSleepTimer()
         artworkJob?.cancel()
         offlinePlayer.release()
         releaseWakeLock()
+        releaseWifiLock()
         abandonAudioFocus()
+        try {
+            audioManager.unregisterAudioDeviceCallback(audioDeviceCallback)
+        } catch (_: Exception) {
+            // Already unregistered
+        }
         try {
             unregisterReceiver(becomingNoisyReceiver)
         } catch (_: IllegalArgumentException) {
@@ -875,6 +1340,23 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         const val ACTION_TOGGLE = "com.example.action.TOGGLE"
         const val ACTION_NEXT = "com.example.action.NEXT"
         const val ACTION_PREVIOUS = "com.example.action.PREVIOUS"
+        const val ACTION_REWIND = "com.example.action.REWIND"
+        const val ACTION_FAST_FORWARD = "com.example.action.FAST_FORWARD"
         const val ACTION_STOP = "com.example.action.STOP"
+
+        const val CUSTOM_ACTION_SHUFFLE = "com.example.custom.SHUFFLE"
+        const val CUSTOM_ACTION_REPEAT = "com.example.custom.REPEAT"
+
+        private const val BT_PREFS_NAME = "streamhub_bt_prefs"
+        private const val KEY_PAUSE_DISCONNECT = "pause_on_disconnect"
+        private const val KEY_AUTO_RESUME_RECONNECT = "auto_resume_on_reconnect"
+        private const val KEY_SMOOTH_DUCKING = "smooth_ducking"
+        private const val KEY_MULTITAP_CONTROLS = "multitap_controls"
+
+        private const val SEEK_STEP_MS = 10_000L
+        private const val DUCK_VOLUME = 0.25f
+        private const val MULTI_TAP_WINDOW_MS = 380L
+        private const val AUTO_RESUME_WINDOW_MS = 15L * 60L * 1000L
+        private const val AVRCP_POSITION_PUSH_INTERVAL_MS = 5_000L
     }
 }

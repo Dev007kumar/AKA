@@ -165,4 +165,34 @@
     <string name="backup_export_failed">Couldn\'t export playlist backup</string>
     <string name="backup_imported">Restored %1$d playlist(s)</string>
     <string name="backup_import_failed">Invalid or unreadable backup file</string>
+
+    <string name="action_bluetooth_controls">Bluetooth &amp; Audio</string>
+    <string name="action_rewind_10">Rewind 10 seconds</string>
+    <string name="action_forward_10">Forward 10 seconds</string>
+    <string name="bt_sheet_title">Bluetooth &amp; Audio Controls</string>
+    <string name="bt_output_bluetooth">Bluetooth Audio</string>
+    <string name="bt_output_wired">Wired Headphones</string>
+    <string name="bt_output_usb">USB Audio</string>
+    <string name="bt_output_speaker">Phone Speaker</string>
+    <string name="bt_status_bluetooth">Bluetooth connected</string>
+    <string name="bt_status_wired">Wired output active</string>
+    <string name="bt_status_usb">USB audio active</string>
+    <string name="bt_status_speaker">Built-in speaker</string>
+    <string name="bt_status_ducked">Volume lowered</string>
+    <string name="bt_toggle_pause_disconnect_title">Pause on disconnect</string>
+    <string name="bt_toggle_pause_disconnect_desc">Pause playback when headphones or Bluetooth disconnect</string>
+    <string name="bt_toggle_auto_resume_title">Auto-resume on reconnect</string>
+    <string name="bt_toggle_auto_resume_desc">Resume music when reconnecting within 15 minutes</string>
+    <string name="bt_toggle_smooth_duck_title">Smooth ducking for alerts</string>
+    <string name="bt_toggle_smooth_duck_desc">Fade volume down during navigation &amp; notifications instead of pausing</string>
+    <string name="bt_toggle_multitap_title">Headset multi-tap gestures</string>
+    <string name="bt_toggle_multitap_desc">1× Play/Pause, 2× Next track, 3× Previous track</string>
+    <string name="bt_open_settings">Bluetooth settings</string>
+    <string name="bt_auto_resumed">Resumed on %1$s</string>
+    <string name="bt_settings_unavailable">Bluetooth settings aren\'t available on this device</string>
+    <string name="bt_custom_shuffle_on">Shuffle On</string>
+    <string name="bt_custom_shuffle_off">Shuffle Off</string>
+    <string name="bt_custom_repeat_off">Repeat Off</string>
+    <string name="bt_custom_repeat_all">Repeat All</string>
+    <string name="bt_custom_repeat_one">Repeat One</string>
 </resources>

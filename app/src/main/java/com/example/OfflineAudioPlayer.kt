@@ -55,6 +55,8 @@ class OfflineAudioPlayer(
     private var equalizer: Equalizer? = null
     private var lastAudioSessionId: Int = C.AUDIO_SESSION_ID_UNSET
     private var tickerJob: Job? = null
+    private var volumeRampJob: Job? = null
+    private var targetVolume: Float = 1.0f
 
     private var savedEqEnabled = false
     private var savedEqPreset = "Flat"
@@ -319,18 +321,97 @@ class OfflineAudioPlayer(
 
     fun resume() {
         val player = exoPlayer ?: return
+        volumeRampJob?.cancel()
         if (player.playbackState == Player.STATE_ENDED) {
             player.seekTo(0L)
         }
+        val wasPlaying = player.isPlaying
+        if (!wasPlaying) {
+            player.volume = 0f
+        }
         player.playWhenReady = true
         player.play()
+        rampVolumeTo(targetVolume, if (wasPlaying) 120L else 180L)
     }
 
     fun pause() {
-        exoPlayer?.pause()
+        val player = exoPlayer
+        volumeRampJob?.cancel()
+        if (player != null && player.isPlaying) {
+            val startVol = player.volume.coerceIn(0f, 1f)
+            stopTicker()
+            _state.update { it.copy(isPlaying = false) }
+            listener.onOfflinePlaybackStateChanged(false)
+            volumeRampJob = scope.launch {
+                val steps = 6
+                val stepDelay = 18L
+                for (i in 1..steps) {
+                    val v = startVol * (1f - i.toFloat() / steps)
+                    try {
+                        player.volume = v.coerceIn(0f, 1f)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    delay(stepDelay)
+                }
+                try {
+                    player.pause()
+                    player.volume = targetVolume
+                } catch (_: Exception) {
+                    // Ignore if released
+                }
+            }
+            return
+        }
+        player?.pause()
         stopTicker()
         _state.update { it.copy(isPlaying = false) }
         listener.onOfflinePlaybackStateChanged(false)
+    }
+
+    fun setTargetVolume(volume: Float, durationMs: Long = 200L) {
+        targetVolume = volume.coerceIn(0f, 1f)
+        rampVolumeTo(targetVolume, durationMs)
+    }
+
+    private fun rampVolumeTo(goal: Float, durationMs: Long) {
+        val player = exoPlayer ?: return
+        volumeRampJob?.cancel()
+        val safeGoal = goal.coerceIn(0f, 1f)
+        if (durationMs <= 0L) {
+            player.volume = safeGoal
+            return
+        }
+        val startVol = player.volume.coerceIn(0f, 1f)
+        if (abs(startVol - safeGoal) < 0.01f) {
+            player.volume = safeGoal
+            return
+        }
+        val steps = (durationMs / 25L).toInt().coerceIn(2, 16)
+        val stepDelay = (durationMs / steps).coerceAtLeast(10L)
+        volumeRampJob = scope.launch {
+            for (i in 1..steps) {
+                val t = i.toFloat() / steps
+                val next = startVol + (safeGoal - startVol) * t
+                try {
+                    player.volume = next.coerceIn(0f, 1f)
+                } catch (_: Exception) {
+                    break
+                }
+                delay(stepDelay)
+            }
+            try {
+                player.volume = safeGoal
+            } catch (_: Exception) {
+                // Ignore if released
+            }
+        }
+    }
+
+    fun seekBy(deltaMs: Long) {
+        val player = exoPlayer ?: return
+        val current = player.currentPosition.coerceAtLeast(0L)
+        seekTo(current + deltaMs)
     }
 
     fun seekTo(positionMs: Long) {
@@ -485,6 +566,8 @@ class OfflineAudioPlayer(
     }
 
     fun release() {
+        volumeRampJob?.cancel()
+        volumeRampJob = null
         stopTicker()
         releaseEqualizer()
         exoPlayer?.removeListener(playerListener)
@@ -508,8 +591,9 @@ class OfflineAudioPlayer(
 
         try {
             val player = ensurePlayer()
+            volumeRampJob?.cancel()
             val mediaItem = MediaItem.fromUri(Uri.parse(track.uriString))
-            player.volume = 1.0f
+            player.volume = targetVolume
             player.setMediaItem(mediaItem)
             val speed = _state.value.playbackSpeed
             player.playbackParameters = if (abs(speed - 1.0f) < 0.01f) {

@@ -275,7 +275,10 @@ class MainActivity : ComponentActivity(),
         }
 
         override fun onPlaybackStateChanged(isPlaying: Boolean) {
-            musicWebView.keepAliveInBackground = isPlaying
+            val keepWarm = isPlaying ||
+                uiState.value.outputDevice.isBluetooth ||
+                mediaService?.hasActiveWebPlaybackSession() == true
+            musicWebView.keepAliveInBackground = keepWarm
             uiState.update { it.copy(isMusicPlaying = isPlaying) }
             if (isPlaying) {
                 ensureNotificationPermission()
@@ -622,6 +625,18 @@ class MainActivity : ComponentActivity(),
                     onRemoveOfflineTrack = ::removeOfflineTrack,
                     onCreatePlaylist = ::createPlaylist,
                     onAddTrackToPlaylist = ::addTrackToPlaylist,
+                    onUpdateBluetoothSettings = { settings ->
+                        mediaService?.updateBehaviorSettings(settings)
+                        uiState.update { it.copy(bluetoothSettings = settings) }
+                    },
+                    onOpenBluetoothSettings = ::openSystemBluetoothSettings,
+                    onActiveTogglePlayPause = {
+                        ensureServiceStarted()
+                        mediaService?.toggleActivePlayPause() ?: WebBridge.sendTogglePlayPause(musicWebView)
+                    },
+                    onActivePrevious = { mediaService?.skipActivePrevious() ?: WebBridge.sendPrevious(musicWebView) },
+                    onActiveNext = { mediaService?.skipActiveNext() ?: WebBridge.sendNext(musicWebView) },
+                    onActiveSeekBy = { deltaMs -> mediaService?.seekActiveBy(deltaMs) ?: WebBridge.sendSeekBy(musicWebView, deltaMs) },
                 )
             }
         }
@@ -663,7 +678,11 @@ class MainActivity : ComponentActivity(),
     override fun onPause() {
         super.onPause()
         CookieManager.getInstance().flush()
-        if (!uiState.value.isMusicPlaying) {
+        val keepMusicAlive = uiState.value.isMusicPlaying ||
+            uiState.value.outputDevice.isBluetooth ||
+            mediaService?.hasActiveWebPlaybackSession() == true
+        musicWebView.keepAliveInBackground = keepMusicAlive
+        if (!keepMusicAlive) {
             musicWebView.onPause()
         }
         if (!isInPictureInPictureMode && !uiState.value.isFullscreen) {
@@ -677,8 +696,13 @@ class MainActivity : ComponentActivity(),
 
     override fun onResume() {
         super.onResume()
-        if (uiState.value.selectedTab == AppTab.MUSIC || uiState.value.isMusicPlaying) {
+        val keepMusicAlive = uiState.value.selectedTab == AppTab.MUSIC ||
+            uiState.value.isMusicPlaying ||
+            uiState.value.outputDevice.isBluetooth ||
+            mediaService?.hasActiveWebPlaybackSession() == true
+        if (keepMusicAlive) {
             musicWebView.onResume()
+            musicWebView.resumeTimers()
         } else {
             musicWebView.onPause()
         }
@@ -1623,6 +1647,24 @@ class MainActivity : ComponentActivity(),
                 }
             }
             launch {
+                service.outputDevice.collect { device ->
+                    musicWebView.keepAliveInBackground = uiState.value.isMusicPlaying ||
+                        device.isBluetooth ||
+                        service.hasActiveWebPlaybackSession()
+                    uiState.update { it.copy(outputDevice = device) }
+                }
+            }
+            launch {
+                service.behaviorSettings.collect { settings ->
+                    uiState.update { it.copy(bluetoothSettings = settings) }
+                }
+            }
+            launch {
+                service.isDucked.collect { ducked ->
+                    uiState.update { it.copy(isAudioDucked = ducked) }
+                }
+            }
+            launch {
                 service.offlinePlayerState.collect { offlineState ->
                     uiState.update { it.copy(offlinePlayer = offlineState) }
                 }
@@ -1704,12 +1746,61 @@ class MainActivity : ComponentActivity(),
         }
     }
 
-    override fun onCommandPlay() = WebBridge.sendPlay(musicWebView)
-    override fun onCommandPause() = WebBridge.sendPause(musicWebView)
-    override fun onCommandToggle() = WebBridge.sendTogglePlayPause(musicWebView)
-    override fun onCommandNext() = WebBridge.sendNext(musicWebView)
-    override fun onCommandPrevious() = WebBridge.sendPrevious(musicWebView)
-    override fun onCommandSeekTo(positionMs: Long) = WebBridge.sendSeekTo(musicWebView, positionMs)
+    private fun openSystemBluetoothSettings() {
+        try {
+            startActivity(Intent(android.provider.Settings.ACTION_BLUETOOTH_SETTINGS))
+        } catch (_: Exception) {
+            showMessage(getString(R.string.bt_settings_unavailable))
+        }
+    }
+
+    private fun prepareMusicWebViewForCommand() {
+        musicWebView.keepAliveInBackground = true
+        musicWebView.onResume()
+        musicWebView.resumeTimers()
+    }
+
+    override fun onCommandPlay() {
+        prepareMusicWebViewForCommand()
+        WebBridge.sendPlay(musicWebView)
+    }
+
+    override fun onCommandPause() {
+        WebBridge.sendPause(musicWebView)
+    }
+
+    override fun onCommandToggle() {
+        prepareMusicWebViewForCommand()
+        WebBridge.sendTogglePlayPause(musicWebView)
+    }
+
+    override fun onCommandNext() {
+        prepareMusicWebViewForCommand()
+        WebBridge.sendNext(musicWebView)
+    }
+
+    override fun onCommandPrevious() {
+        prepareMusicWebViewForCommand()
+        WebBridge.sendPrevious(musicWebView)
+    }
+
+    override fun onCommandSeekTo(positionMs: Long) {
+        prepareMusicWebViewForCommand()
+        WebBridge.sendSeekTo(musicWebView, positionMs)
+    }
+
+    override fun onCommandSeekBy(deltaMs: Long) {
+        prepareMusicWebViewForCommand()
+        WebBridge.sendSeekBy(musicWebView, deltaMs)
+    }
+
+    override fun onCommandSetVolume(volume: Float) {
+        WebBridge.sendSetVolume(musicWebView, volume)
+    }
+
+    override fun onBluetoothAutoResumed(deviceName: String) {
+        showMessage(getString(R.string.bt_auto_resumed, deviceName))
+    }
 
     override fun onSleepTimerExpired() {
         showMessage(getString(R.string.sleep_timer_ended))

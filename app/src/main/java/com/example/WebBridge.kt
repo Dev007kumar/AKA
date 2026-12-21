@@ -264,6 +264,16 @@ class WebBridge(
             evaluate(webView, "window.__streamhub && window.__streamhub.seekTo($sec);")
         }
 
+        fun sendSeekBy(webView: WebView?, deltaMs: Long) {
+            val deltaSec = deltaMs / 1000.0
+            evaluate(webView, "window.__streamhub && window.__streamhub.seekBy($deltaSec);")
+        }
+
+        fun sendSetVolume(webView: WebView?, volume: Float) {
+            val safeVol = volume.coerceIn(0f, 1f)
+            evaluate(webView, "window.__streamhub && window.__streamhub.setVolume($safeVol);")
+        }
+
         fun requestDownloadCurrentSong(webView: WebView?) {
             evaluate(webView, "window.__streamhub && window.__streamhub.downloadCurrentSong();")
         }
@@ -1209,6 +1219,51 @@ class WebBridge(
                         if (m && isFinite(seconds)) {
                             try { m.currentTime = seconds; } catch (e) {}
                         }
+                    },
+                    seekBy: function(deltaSeconds) {
+                        if (!isFinite(deltaSeconds)) return;
+                        var m = getPrimaryMedia();
+                        if (m && isFinite(m.currentTime)) {
+                            var dur = isFinite(m.duration) && m.duration > 0 ? m.duration : (m.currentTime + Math.abs(deltaSeconds) + 1);
+                            var target = Math.max(0, Math.min(dur, m.currentTime + deltaSeconds));
+                            if (typeof actionHandlers["seekto"] === "function") {
+                                try { actionHandlers["seekto"]({ seekTime: target }); return; } catch (e) {}
+                            }
+                            try { m.currentTime = target; } catch (e) {}
+                        } else if (deltaSeconds < 0 && typeof actionHandlers["seekbackward"] === "function") {
+                            try { actionHandlers["seekbackward"]({ seekOffset: Math.abs(deltaSeconds) }); } catch (e) {}
+                        } else if (deltaSeconds > 0 && typeof actionHandlers["seekforward"] === "function") {
+                            try { actionHandlers["seekforward"]({ seekOffset: deltaSeconds }); } catch (e) {}
+                        }
+                    },
+                    setVolume: function(targetVol) {
+                        var safeGoal = Math.max(0, Math.min(1, Number(targetVol)));
+                        if (!isFinite(safeGoal)) return;
+                        var list = document.querySelectorAll("audio, video");
+                        if (!list || list.length === 0) return;
+                        if (window.__shVolTimer) {
+                            clearInterval(window.__shVolTimer);
+                            window.__shVolTimer = null;
+                        }
+                        var starts = [];
+                        for (var i = 0; i < list.length; i++) {
+                            starts.push(isFinite(list[i].volume) ? list[i].volume : 1);
+                        }
+                        var step = 0;
+                        var totalSteps = 8;
+                        window.__shVolTimer = setInterval(function() {
+                            step++;
+                            var t = Math.min(1, step / totalSteps);
+                            for (var j = 0; j < list.length; j++) {
+                                try {
+                                    list[j].volume = Math.max(0, Math.min(1, starts[j] + (safeGoal - starts[j]) * t));
+                                } catch (e) {}
+                            }
+                            if (step >= totalSteps) {
+                                clearInterval(window.__shVolTimer);
+                                window.__shVolTimer = null;
+                            }
+                        }, 25);
                     },
                     downloadCurrentSong: function() {
                         readMetadata();
