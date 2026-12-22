@@ -18,6 +18,8 @@ import android.media.AudioDeviceCallback
 import android.media.AudioDeviceInfo
 import android.media.AudioFocusRequest
 import android.media.AudioManager
+import android.media.MediaMetadataRetriever
+import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Binder
 import android.os.Build
@@ -32,6 +34,7 @@ import android.support.v4.media.MediaMetadataCompat
 import android.support.v4.media.session.MediaSessionCompat
 import android.support.v4.media.session.PlaybackStateCompat
 import android.util.Base64
+import android.util.LruCache
 import android.view.KeyEvent
 import androidx.core.app.NotificationCompat
 import androidx.core.app.ServiceCompat
@@ -73,6 +76,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         fun onCommandSeekTo(positionMs: Long)
         fun onCommandSeekBy(deltaMs: Long) {}
         fun onCommandSetVolume(volume: Float) {}
+        fun onCommandToggleFavorite() {}
         fun onBluetoothAutoResumed(deviceName: String) {}
         fun onSleepTimerExpired()
         fun onOfflinePlaybackError(message: String)
@@ -105,6 +109,9 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     private var lastPushedState: Int = -1
     private var lastPushedSource: PlaybackSource = PlaybackSource.NONE
     private var lastQueueSignature: String = ""
+    private var lastNotificationSignature: String = ""
+    private var isCurrentTrackFavorited: Boolean = false
+    private var lastSubtextMinute: Int = -1
 
     // Multi-tap headset button state
     private var headsetTapCount = 0
@@ -125,7 +132,10 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     }
 
     private var currentArtworkKey: String = ""
+    private var failedArtworkKey: String = ""
     private var currentArtworkBitmap: Bitmap? = null
+    private var defaultArtworkBitmap: Bitmap? = null
+    private val artworkCache = LruCache<String, Bitmap>(ARTWORK_CACHE_MAX_ENTRIES)
     private var artworkJob: Job? = null
     private var sleepTimerJob: Job? = null
 
@@ -299,6 +309,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
                 ACTION_PREVIOUS -> dispatchPrevious()
                 ACTION_REWIND -> dispatchSeekBy(-SEEK_STEP_MS)
                 ACTION_FAST_FORWARD -> dispatchSeekBy(SEEK_STEP_MS)
+                ACTION_TOGGLE_FAVORITE -> commandListener?.onCommandToggleFavorite()
                 ACTION_STOP -> stopPlaybackAndNotification()
             }
         }
@@ -332,6 +343,12 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     fun hasActiveWebPlaybackSession(): Boolean =
         _activeSource.value == PlaybackSource.WEB_MUSIC &&
             (_trackState.value.isPlaying || _trackState.value.title.isNotBlank() || pausedByDisconnectAtMs > 0L)
+
+    fun setCurrentTrackFavorited(isFavorited: Boolean) {
+        if (isCurrentTrackFavorited == isFavorited) return
+        isCurrentTrackFavorited = isFavorited
+        syncPlaybackStateNow()
+    }
 
     fun toggleActivePlayPause() {
         pausedByDisconnectAtMs = 0L
@@ -454,6 +471,9 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     fun setPlaybackSpeed(speed: Float) {
         offlinePlayer.setPlaybackSpeed(speed)
+        if (_activeSource.value == PlaybackSource.OFFLINE) {
+            updatePlaybackStateCompat(force = true)
+        }
     }
 
     fun setEqualizerEnabled(enabled: Boolean) {
@@ -480,16 +500,25 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     override fun onOfflineTrackStarted(track: LocalTrack) {
         _activeSource.value = PlaybackSource.OFFLINE
+        val artworkSource = track.artworkPath.ifBlank {
+            if (track.uriString.startsWith("content://", ignoreCase = true) ||
+                track.uriString.startsWith("/")
+            ) {
+                track.uriString
+            } else {
+                ""
+            }
+        }
         _trackState.value = TrackMetadata(
             title = track.title,
             artist = track.artist,
             album = track.album,
-            artworkUrl = track.artworkPath,
+            artworkUrl = artworkSource,
             durationMs = track.durationMs,
             positionMs = 0L,
             isPlaying = true,
         )
-        loadArtwork(track.artworkPath)
+        loadArtwork(artworkSource, syncImmediately = false)
         syncMediaSessionAndNotification()
     }
 
@@ -521,16 +550,24 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             return
         }
         val current = _trackState.value
+        val trackChanged =
+            (title.isNotBlank() && title != current.title) ||
+                (artist.isNotBlank() && artist != current.artist)
+        val nextArtworkUrl = when {
+            artworkUrl.isNotBlank() -> artworkUrl
+            trackChanged -> ""
+            else -> current.artworkUrl
+        }
         val updated = current.copy(
             title = title.ifBlank { current.title },
             artist = artist.ifBlank { current.artist },
             album = album.ifBlank { current.album },
-            artworkUrl = artworkUrl.ifBlank { current.artworkUrl },
+            artworkUrl = nextArtworkUrl,
         )
         _trackState.value = updated
 
-        if (updated.artworkUrl.isNotBlank() && updated.artworkUrl != currentArtworkKey) {
-            loadArtwork(updated.artworkUrl)
+        if (nextArtworkUrl != currentArtworkKey || (trackChanged && nextArtworkUrl.isBlank())) {
+            loadArtwork(nextArtworkUrl, syncImmediately = false)
         }
         syncMediaSessionAndNotification()
     }
@@ -584,8 +621,16 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
                 delay(1000L)
                 remaining--
                 _sleepTimerRemainingSeconds.value = remaining
+                val minuteBucket = (remaining + 59) / 60
+                if (minuteBucket != lastSubtextMinute) {
+                    lastSubtextMinute = minuteBucket
+                    if (isForegroundActive) {
+                        postNotificationIfChanged()
+                    }
+                }
             }
             if (remaining <= 0) {
+                lastSubtextMinute = -1
                 _sleepTimerRemainingSeconds.value = null
                 resumeOnFocusGain = false
                 abandonAudioFocus()
@@ -599,13 +644,18 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     fun cancelSleepTimer() {
         sleepTimerJob?.cancel()
         sleepTimerJob = null
+        lastSubtextMinute = -1
         _sleepTimerRemainingSeconds.value = null
+        if (isForegroundActive) {
+            postNotificationIfChanged()
+        }
     }
 
     fun stopPlaybackAndNotification() {
         mainHandler.removeCallbacks(headsetTapRunnable)
         headsetTapCount = 0
         pausedByDisconnectAtMs = 0L
+        lastNotificationSignature = ""
         resumeOnFocusGain = false
         if (_isDucked.value) {
             applyDucking(false)
@@ -745,6 +795,11 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             if (!resumeOnFocusGain && !_isDucked.value) {
                 abandonAudioFocus()
             }
+            // Allow smooth swipe-dismiss when paused while keeping the rich card visible
+            if (isForegroundActive && previous) {
+                ServiceCompat.stopForeground(this, ServiceCompat.STOP_FOREGROUND_DETACH)
+                isForegroundActive = false
+            }
         }
         syncMediaSessionAndNotification()
     }
@@ -798,6 +853,9 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
                     override fun onCustomAction(action: String?, extras: Bundle?) {
                         when (action) {
+                            CUSTOM_ACTION_FAVORITE -> commandListener?.onCommandToggleFavorite()
+                            CUSTOM_ACTION_REWIND_10 -> dispatchSeekBy(-SEEK_STEP_MS)
+                            CUSTOM_ACTION_FORWARD_10 -> dispatchSeekBy(SEEK_STEP_MS)
                             CUSTOM_ACTION_SHUFFLE -> if (_activeSource.value == PlaybackSource.OFFLINE) {
                                 toggleShuffle()
                             }
@@ -877,8 +935,8 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     private fun syncPlaybackStateNow() {
         updatePlaybackStateCompat(force = true)
-        if (isForegroundActive) {
-            notificationManager.notify(NOTIFICATION_ID, buildNotification())
+        if (isForegroundActive || _trackState.value.title.isNotBlank()) {
+            postNotificationIfChanged()
         }
     }
 
@@ -886,8 +944,47 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         updateMetadataCompat()
         updateQueueCompat()
         updatePlaybackStateCompat(force = true)
-        if (isForegroundActive) {
+        if (isForegroundActive || _trackState.value.title.isNotBlank()) {
+            postNotificationIfChanged()
+        }
+    }
+
+    private fun postNotificationIfChanged() {
+        val sig = buildNotificationSignature()
+        if (sig == lastNotificationSignature) return
+        lastNotificationSignature = sig
+        try {
             notificationManager.notify(NOTIFICATION_ID, buildNotification())
+        } catch (_: SecurityException) {
+            // Ignored if notification permission was revoked
+        }
+    }
+
+    private fun buildNotificationSignature(): String {
+        val state = _trackState.value
+        val metadata = getCurrentMediaMetadata()
+        val offline = offlinePlayer.state.value
+        val sleepMin = _sleepTimerRemainingSeconds.value?.let { (it + 59) / 60 } ?: -1
+        val metadataTitle = metadata?.getString(MediaMetadataCompat.METADATA_KEY_TITLE).orEmpty()
+        val metadataArtist = metadata?.getString(MediaMetadataCompat.METADATA_KEY_ARTIST).orEmpty()
+        val metadataAlbum = metadata?.getString(MediaMetadataCompat.METADATA_KEY_ALBUM).orEmpty()
+        val metadataArtUri = extractArtworkUriFromMetadata(metadata)
+        val metadataArtwork = extractArtworkBitmapFromMetadata(metadata)
+        val artworkToken = metadataArtwork?.let { "${System.identityHashCode(it)}:${it.generationId}" } ?: "none"
+        return buildString {
+            append(_activeSource.value.name).append('|')
+            append(metadataTitle.ifBlank { state.title }).append('|')
+            append(metadataArtist.ifBlank { state.artist }).append('|')
+            append(metadataAlbum.ifBlank { state.album }).append('|')
+            append(state.isPlaying).append('|')
+            append(isCurrentTrackFavorited).append('|')
+            append(metadataArtUri.ifBlank { currentArtworkKey }).append('|')
+            append(artworkToken).append('|')
+            append(offline.currentIndex).append('/').append(offline.queue.size).append('|')
+            append(offline.shuffleEnabled).append('|')
+            append(offline.repeatMode.name).append('|')
+            append(_outputDevice.value.kind.name).append(':').append(_outputDevice.value.deviceName).append('|')
+            append(sleepMin)
         }
     }
 
@@ -911,11 +1008,58 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
                 builder.putLong(MediaMetadataCompat.METADATA_KEY_NUM_TRACKS, offline.queue.size.toLong())
             }
         }
-        currentArtworkBitmap?.let { bmp ->
+        if (state.artworkUrl.isNotBlank()) {
+            builder.putString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI, state.artworkUrl)
+            builder.putString(MediaMetadataCompat.METADATA_KEY_ART_URI, state.artworkUrl)
+            builder.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI, state.artworkUrl)
+        }
+        // Only attach the current track's loaded bitmap (or default art) to avoid stale cover flashes
+        // and keep Binder payloads small with <= 512px bitmaps.
+        val art = currentArtworkBitmap ?: getDefaultArtwork()
+        art?.let { bmp ->
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, bmp)
             builder.putBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON, bmp)
         }
         mediaSession.setMetadata(builder.build())
+    }
+
+    private fun getCurrentMediaMetadata(): MediaMetadataCompat? =
+        if (::mediaSession.isInitialized) mediaSession.controller?.metadata else null
+
+    private fun extractArtworkBitmapFromMetadata(metadata: MediaMetadataCompat?): Bitmap? {
+        if (metadata == null) return null
+        return metadata.getBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART)
+            ?: metadata.getBitmap(MediaMetadataCompat.METADATA_KEY_ART)
+            ?: metadata.getBitmap(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON)
+            ?: metadata.description?.iconBitmap
+    }
+
+    private fun extractArtworkUriFromMetadata(metadata: MediaMetadataCompat?): String {
+        if (metadata == null) return ""
+        return metadata.getString(MediaMetadataCompat.METADATA_KEY_ALBUM_ART_URI)
+            ?.takeIf { it.isNotBlank() }
+            ?: metadata.getString(MediaMetadataCompat.METADATA_KEY_ART_URI)
+                ?.takeIf { it.isNotBlank() }
+            ?: metadata.getString(MediaMetadataCompat.METADATA_KEY_DISPLAY_ICON_URI)
+                ?.takeIf { it.isNotBlank() }
+            ?: metadata.description?.iconUri?.toString()?.takeIf { it.isNotBlank() }
+            ?: ""
+    }
+
+    private fun resolveArtworkFromMetadata(metadata: MediaMetadataCompat?): Bitmap? {
+        val bitmapFromMetadata = extractArtworkBitmapFromMetadata(metadata)
+        val uriFromMetadata = extractArtworkUriFromMetadata(metadata)
+
+        // If MediaMetadataCompat specifies a dynamic artwork URI that is not yet loaded or cached,
+        // kick off background loading without blocking the main thread.
+        if (uriFromMetadata.isNotBlank() &&
+            uriFromMetadata != currentArtworkKey &&
+            uriFromMetadata != failedArtworkKey
+        ) {
+            loadArtwork(uriFromMetadata, syncImmediately = false)
+        }
+
+        return bitmapFromMetadata ?: getDefaultArtwork()
     }
 
     private fun updateQueueCompat() {
@@ -971,6 +1115,17 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             PlaybackStateCompat.ACTION_SEEK_TO
 
         val pbBuilder = PlaybackStateCompat.Builder()
+        // Primary custom action on Android 13+ media pill: Favorite heart (works on both Web & Offline)
+        pbBuilder.addCustomAction(
+            PlaybackStateCompat.CustomAction.Builder(
+                CUSTOM_ACTION_FAVORITE,
+                getString(
+                    if (isCurrentTrackFavorited) R.string.notif_action_favorite_remove
+                    else R.string.notif_action_favorite_add,
+                ),
+                if (isCurrentTrackFavorited) R.drawable.ic_favorite_filled else R.drawable.ic_favorite_outline,
+            ).build(),
+        )
         if (_activeSource.value == PlaybackSource.OFFLINE) {
             actions = actions or PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM
             val offline = offlinePlayer.state.value
@@ -996,6 +1151,21 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             if (offline.currentIndex >= 0) {
                 pbBuilder.setActiveQueueItemId(offline.currentIndex.toLong())
             }
+        } else {
+            pbBuilder.addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    CUSTOM_ACTION_REWIND_10,
+                    getString(R.string.action_rewind_10),
+                    R.drawable.ic_replay_10,
+                ).build(),
+            )
+            pbBuilder.addCustomAction(
+                PlaybackStateCompat.CustomAction.Builder(
+                    CUSTOM_ACTION_FORWARD_10,
+                    getString(R.string.action_forward_10),
+                    R.drawable.ic_forward_10,
+                ).build(),
+            )
         }
 
         val speed = when {
@@ -1005,7 +1175,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         }
         pbBuilder
             .setActions(actions)
-            .setState(playbackState, state.positionMs, speed)
+            .setState(playbackState, state.positionMs.coerceAtLeast(0L), speed, now)
         mediaSession.setPlaybackState(pbBuilder.build())
         mediaSession.isActive = state.isPlaying || state.title.isNotBlank() || _outputDevice.value.isBluetooth
     }
@@ -1030,10 +1200,47 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         }
     }
 
+    private fun buildNotificationSubText(state: TrackMetadata): String? {
+        val parts = mutableListOf<String>()
+        val device = _outputDevice.value
+        if (device.isBluetooth) {
+            parts.add(device.deviceName.ifBlank { getString(R.string.bt_output_bluetooth) })
+        } else if (device.kind == AudioOutputKind.WIRED) {
+            parts.add(getString(R.string.bt_output_wired))
+        } else if (device.kind == AudioOutputKind.USB) {
+            parts.add(device.deviceName.ifBlank { getString(R.string.bt_output_usb) })
+        }
+
+        val sleepSec = _sleepTimerRemainingSeconds.value
+        if (sleepSec != null && sleepSec > 0) {
+            val mins = (sleepSec + 59) / 60
+            parts.add(getString(R.string.notif_sleep_remaining, "${mins}m"))
+        } else if (_activeSource.value == PlaybackSource.OFFLINE) {
+            val offline = offlinePlayer.state.value
+            if (offline.queue.size > 1 && offline.currentIndex >= 0) {
+                parts.add(getString(R.string.notif_track_index, offline.currentIndex + 1, offline.queue.size))
+            } else {
+                parts.add(getString(R.string.tab_offline))
+            }
+        } else if (state.album.isNotBlank()) {
+            parts.add(state.album)
+        }
+        return parts.takeIf { it.isNotEmpty() }?.joinToString(" • ")
+    }
+
     private fun buildNotification(): Notification {
         val state = _trackState.value
-        val title = state.title.ifBlank { getString(R.string.notification_default_title) }
-        val artist = state.artist.ifBlank { getString(R.string.notification_default_artist) }
+        val metadata = getCurrentMediaMetadata()
+        val metadataTitle = metadata?.getString(MediaMetadataCompat.METADATA_KEY_TITLE).orEmpty()
+        val metadataArtist = metadata?.getString(MediaMetadataCompat.METADATA_KEY_ARTIST).orEmpty()
+        val metadataAlbum = metadata?.getString(MediaMetadataCompat.METADATA_KEY_ALBUM).orEmpty()
+        val displayState = state.copy(
+            title = metadataTitle.ifBlank { state.title },
+            artist = metadataArtist.ifBlank { state.artist },
+            album = metadataAlbum.ifBlank { state.album },
+        )
+        val title = displayState.title.ifBlank { getString(R.string.notification_default_title) }
+        val artist = displayState.artist.ifBlank { getString(R.string.notification_default_artist) }
         val targetTab = if (_activeSource.value == PlaybackSource.OFFLINE) {
             AppTab.OFFLINE.id
         } else {
@@ -1048,6 +1255,15 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
                 putExtra(EXTRA_OPEN_TAB, targetTab)
             },
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+        )
+
+        val favoriteAction = NotificationCompat.Action(
+            if (isCurrentTrackFavorited) R.drawable.ic_favorite_filled else R.drawable.ic_favorite_outline,
+            getString(
+                if (isCurrentTrackFavorited) R.string.notif_action_favorite_remove
+                else R.string.notif_action_favorite_add,
+            ),
+            serviceActionIntent(ACTION_TOGGLE_FAVORITE, 6),
         )
 
         val prevAction = NotificationCompat.Action(
@@ -1086,18 +1302,20 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             .setSmallIcon(R.drawable.ic_music_note)
             .setContentTitle(title)
             .setContentText(artist)
-            .setSubText(
-                if (_activeSource.value == PlaybackSource.OFFLINE) {
-                    getString(R.string.tab_offline)
-                } else {
-                    state.album.ifBlank { null }
-                },
-            )
+            .setSubText(buildNotificationSubText(displayState))
             .setContentIntent(contentIntent)
             .setDeleteIntent(serviceActionIntent(ACTION_STOP, 5))
             .setVisibility(NotificationCompat.VISIBILITY_PUBLIC)
+            .setCategory(NotificationCompat.CATEGORY_TRANSPORT)
+            .setPriority(NotificationCompat.PRIORITY_LOW)
+            .setShowWhen(false)
+            .setSilent(true)
             .setOnlyAlertOnce(true)
+            .setColorized(true)
+            .setLocalOnly(false)
             .setOngoing(state.isPlaying)
+            .setForegroundServiceBehavior(NotificationCompat.FOREGROUND_SERVICE_IMMEDIATE)
+            .addAction(favoriteAction)
             .addAction(prevAction)
             .addAction(playPauseAction)
             .addAction(nextAction)
@@ -1105,10 +1323,11 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             .setStyle(
                 MediaStyle()
                     .setMediaSession(mediaSession.sessionToken)
-                    .setShowActionsInCompactView(0, 1, 2),
+                    .setShowActionsInCompactView(1, 2, 3),
             )
 
-        currentArtworkBitmap?.let { builder.setLargeIcon(it) }
+        val art = resolveArtworkFromMetadata(metadata)
+        art?.let { builder.setLargeIcon(it) }
         return builder.build()
     }
 
@@ -1270,35 +1489,91 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
             .apply()
     }
 
-    private fun loadArtwork(source: String) {
+    private fun getDefaultArtwork(): Bitmap? {
+        defaultArtworkBitmap?.let { return it }
+        return try {
+            val opts = BitmapFactory.Options().apply {
+                inJustDecodeBounds = true
+            }
+            BitmapFactory.decodeResource(resources, R.drawable.img_default_album_art_1797668232674, opts)
+            opts.inSampleSize = calculateInSampleSize(opts.outWidth, opts.outHeight, ARTWORK_MAX_PX)
+            opts.inJustDecodeBounds = false
+            BitmapFactory.decodeResource(resources, R.drawable.img_default_album_art_1797668232674, opts)
+                ?.also { defaultArtworkBitmap = it }
+        } catch (_: Exception) {
+            null
+        }
+    }
+
+    private fun loadArtwork(source: String, syncImmediately: Boolean = true) {
+        if (source == currentArtworkKey &&
+            (currentArtworkBitmap != null || artworkJob?.isActive == true || source == failedArtworkKey)
+        ) {
+            return
+        }
         currentArtworkKey = source
+        failedArtworkKey = ""
         artworkJob?.cancel()
+        artworkJob = null
         if (source.isBlank()) {
             currentArtworkBitmap = null
-            syncMediaSessionAndNotification()
+            if (syncImmediately) syncMediaSessionAndNotification()
             return
+        }
+        // Serve instantly from LRU cache to eliminate cover flicker on track changes
+        artworkCache.get(source)?.let { cached ->
+            currentArtworkBitmap = cached
+            if (syncImmediately) syncMediaSessionAndNotification()
+            return
+        }
+        // Clear previous track's bitmap immediately so stale artwork never flashes
+        currentArtworkBitmap = null
+        if (syncImmediately) {
+            syncMediaSessionAndNotification()
         }
         artworkJob = serviceScope.launch {
             val bmp = withContext(Dispatchers.IO) { fetchBitmap(source) }
-            if (source == currentArtworkKey) {
+            if (source != currentArtworkKey) return@launch
+            if (bmp != null) {
+                artworkCache.put(source, bmp)
                 currentArtworkBitmap = bmp
-                syncMediaSessionAndNotification()
+            } else {
+                failedArtworkKey = source
+                currentArtworkBitmap = null
             }
+            syncMediaSessionAndNotification()
         }
     }
 
     private fun fetchBitmap(source: String): Bitmap? {
         return try {
-            when {
+            val bytes = when {
                 source.startsWith("/") -> {
                     val file = File(source)
-                    if (file.exists()) BitmapFactory.decodeFile(file.absolutePath) else null
+                    if (!file.exists()) return null
+                    if (isLikelyAudioFile(file.name)) {
+                        extractEmbeddedArtwork(file.path) ?: return null
+                    } else {
+                        file.takeIf { it.length() in 1..MAX_ARTWORK_BYTES.toLong() }?.readBytes()
+                            ?: extractEmbeddedArtwork(file.path)
+                            ?: return null
+                    }
+                }
+                source.startsWith("content://", ignoreCase = true) -> {
+                    val uri = Uri.parse(source)
+                    val mime = contentResolver.getType(uri).orEmpty()
+                    if (mime.startsWith("audio/", ignoreCase = true)) {
+                        extractEmbeddedArtwork(uri) ?: return null
+                    } else {
+                        contentResolver.openInputStream(uri)?.use { stream ->
+                            readBytesCapped(stream, MAX_ARTWORK_BYTES)
+                        } ?: extractEmbeddedArtwork(uri) ?: return null
+                    }
                 }
                 source.startsWith("data:image", ignoreCase = true) -> {
                     val base64Part = source.substringAfter("base64,", "")
                     if (base64Part.isBlank()) return null
-                    val bytes = Base64.decode(base64Part, Base64.DEFAULT)
-                    BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+                    Base64.decode(base64Part, Base64.DEFAULT)
                 }
                 source.startsWith("https://", ignoreCase = true) -> {
                     val conn = (URL(source).openConnection() as HttpURLConnection).apply {
@@ -1306,15 +1581,110 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
                         readTimeout = 5000
                         instanceFollowRedirects = true
                     }
-                    conn.inputStream.use { input ->
-                        BitmapFactory.decodeStream(input)
+                    try {
+                        val code = conn.responseCode
+                        if (code !in 200..299) return null
+                        val contentType = conn.contentType.orEmpty()
+                        if (contentType.isNotBlank() &&
+                            !contentType.startsWith("image/", ignoreCase = true) &&
+                            !contentType.startsWith("application/octet-stream", ignoreCase = true)
+                        ) {
+                            return null
+                        }
+                        conn.inputStream.use { readBytesCapped(it, MAX_ARTWORK_BYTES) }
+                    } finally {
+                        conn.disconnect()
                     }
                 }
-                else -> null
-            }
+                else -> return null
+            } ?: return null
+            decodeSampledBitmap(bytes, ARTWORK_MAX_PX)
         } catch (_: Exception) {
             null
         }
+    }
+
+    private fun isLikelyAudioFile(name: String): Boolean {
+        val ext = name.substringAfterLast('.', "").lowercase()
+        return ext in AUDIO_EXTENSIONS
+    }
+
+    private fun extractEmbeddedArtwork(path: String): ByteArray? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(path)
+            retriever.embeddedPicture
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+                // Safe ignore
+            }
+        }
+    }
+
+    private fun extractEmbeddedArtwork(uri: Uri): ByteArray? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(this, uri)
+            retriever.embeddedPicture
+        } catch (_: Exception) {
+            null
+        } finally {
+            try {
+                retriever.release()
+            } catch (_: Exception) {
+                // Safe ignore
+            }
+        }
+    }
+
+    private fun readBytesCapped(input: java.io.InputStream, maxBytes: Int): ByteArray? {
+        val output = java.io.ByteArrayOutputStream()
+        val buffer = ByteArray(8192)
+        var total = 0
+        while (true) {
+            val read = input.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) return null
+            output.write(buffer, 0, read)
+        }
+        return output.toByteArray()
+    }
+
+    private fun decodeSampledBitmap(bytes: ByteArray, maxDim: Int): Bitmap? {
+        if (bytes.isEmpty()) return null
+        val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size, bounds)
+        if (bounds.outWidth <= 0 || bounds.outHeight <= 0) return null
+        val sampleSize = calculateInSampleSize(bounds.outWidth, bounds.outHeight, maxDim)
+        val opts = BitmapFactory.Options().apply { inSampleSize = sampleSize }
+        val decoded = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts) ?: return null
+        val w = decoded.width
+        val h = decoded.height
+        val largest = maxOf(w, h)
+        if (largest <= maxDim) return decoded
+        val scale = maxDim.toFloat() / largest
+        val scaledW = (w * scale).toInt().coerceAtLeast(1)
+        val scaledH = (h * scale).toInt().coerceAtLeast(1)
+        val scaled = Bitmap.createScaledBitmap(decoded, scaledW, scaledH, true)
+        if (scaled !== decoded) decoded.recycle()
+        return scaled
+    }
+
+    private fun calculateInSampleSize(width: Int, height: Int, maxDim: Int): Int {
+        var inSampleSize = 1
+        if (width > maxDim || height > maxDim) {
+            val halfW = width / 2
+            val halfH = height / 2
+            while ((halfW / inSampleSize) >= maxDim && (halfH / inSampleSize) >= maxDim) {
+                inSampleSize *= 2
+            }
+        }
+        return inSampleSize.coerceAtLeast(1)
     }
 
     override fun onDestroy() {
@@ -1322,6 +1692,8 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         mainHandler.removeCallbacks(headsetTapRunnable)
         cancelSleepTimer()
         artworkJob?.cancel()
+        artworkCache.evictAll()
+        defaultArtworkBitmap = null
         offlinePlayer.release()
         releaseWakeLock()
         releaseWifiLock()
@@ -1353,8 +1725,12 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         const val ACTION_PREVIOUS = "com.example.action.PREVIOUS"
         const val ACTION_REWIND = "com.example.action.REWIND"
         const val ACTION_FAST_FORWARD = "com.example.action.FAST_FORWARD"
+        const val ACTION_TOGGLE_FAVORITE = "com.example.action.TOGGLE_FAVORITE"
         const val ACTION_STOP = "com.example.action.STOP"
 
+        const val CUSTOM_ACTION_FAVORITE = "com.example.custom.FAVORITE"
+        const val CUSTOM_ACTION_REWIND_10 = "com.example.custom.REWIND_10"
+        const val CUSTOM_ACTION_FORWARD_10 = "com.example.custom.FORWARD_10"
         const val CUSTOM_ACTION_SHUFFLE = "com.example.custom.SHUFFLE"
         const val CUSTOM_ACTION_REPEAT = "com.example.custom.REPEAT"
 
@@ -1369,5 +1745,9 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         private const val MULTI_TAP_WINDOW_MS = 380L
         private const val AUTO_RESUME_WINDOW_MS = 15L * 60L * 1000L
         private const val AVRCP_POSITION_PUSH_INTERVAL_MS = 5_000L
+        private const val ARTWORK_MAX_PX = 512
+        private const val ARTWORK_CACHE_MAX_ENTRIES = 12
+        private const val MAX_ARTWORK_BYTES = 5 * 1024 * 1024
+        private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "flac", "ogg", "wav", "opus", "webm", "mkv")
     }
 }

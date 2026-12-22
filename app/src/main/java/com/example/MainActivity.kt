@@ -1476,6 +1476,7 @@ class MainActivity : ComponentActivity(),
                     album = resolvedAlbum,
                     url = safeUrl,
                 )
+                mediaService?.setCurrentTrackFavorited(nowFav)
                 showMessage(
                     getString(if (nowFav) R.string.playlist_favorited else R.string.playlist_unfavorited),
                 )
@@ -1535,6 +1536,9 @@ class MainActivity : ComponentActivity(),
     private fun toggleFavoriteTrack(track: LocalTrack) {
         lifecycleScope.launch {
             val nowFav = repository.toggleFavorite(track.id)
+            if (uiState.value.offlinePlayer.currentTrack?.id == track.id) {
+                mediaService?.setCurrentTrackFavorited(nowFav)
+            }
             showMessage(
                 getString(if (nowFav) R.string.playlist_favorited else R.string.playlist_unfavorited),
             )
@@ -1885,6 +1889,11 @@ class MainActivity : ComponentActivity(),
             launch {
                 service.offlinePlayerState.collect { offlineState ->
                     uiState.update { it.copy(offlinePlayer = offlineState) }
+                    if (service.activeSource.value == PlaybackSource.OFFLINE) {
+                        val favIds = repository.playlists.value.firstOrNull { it.isFavorites }?.trackIds?.toSet().orEmpty()
+                        val isFav = offlineState.currentTrack?.id in favIds
+                        service.setCurrentTrackFavorited(isFav)
+                    }
                 }
             }
             launch {
@@ -1898,22 +1907,26 @@ class MainActivity : ComponentActivity(),
                 service.activeSource.collect { source ->
                     if (source == PlaybackSource.OFFLINE) {
                         uiState.update { it.copy(isMusicPlaying = false) }
+                        val favIds = repository.playlists.value.firstOrNull { it.isFavorites }?.trackIds?.toSet().orEmpty()
+                        service.setCurrentTrackFavorited(service.offlinePlayerState.value.currentTrack?.id in favIds)
+                    } else if (source == PlaybackSource.WEB_MUSIC) {
+                        val track = service.trackState.value
+                        service.setCurrentTrackFavorited(repository.isWebTrackFavorited(track.title, track.artist))
                     }
                 }
             }
             launch {
                 service.trackState.collect { track ->
                     if (service.activeSource.value == PlaybackSource.WEB_MUSIC) {
+                        val isFav = repository.isWebTrackFavorited(track.title, track.artist)
+                        service.setCurrentTrackFavorited(isFav)
                         uiState.update {
                             it.copy(
                                 isMusicPlaying = track.isPlaying,
                                 currentTrackTitle = track.title,
                                 currentTrackArtist = track.artist,
                                 currentTrackAlbum = track.album,
-                                isCurrentWebTrackFavorited = repository.isWebTrackFavorited(
-                                    track.title,
-                                    track.artist,
-                                ),
+                                isCurrentWebTrackFavorited = isFav,
                             )
                         }
                     }
@@ -2021,6 +2034,18 @@ class MainActivity : ComponentActivity(),
 
     override fun onCommandSetVolume(volume: Float) {
         WebBridge.sendSetVolume(musicWebView, volume)
+    }
+
+    override fun onCommandToggleFavorite() {
+        val svc = mediaService
+        if (svc?.activeSource?.value == PlaybackSource.OFFLINE) {
+            val track = uiState.value.offlinePlayer.currentTrack
+            if (track != null) {
+                toggleFavoriteTrack(track)
+            }
+        } else {
+            toggleFavoriteWebTrack()
+        }
     }
 
     override fun onBluetoothAutoResumed(deviceName: String) {

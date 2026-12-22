@@ -209,4 +209,9 @@
     <string name="eq_hp_imported">Imported %1$d headphone profile(s)</string>
     <string name="eq_hp_exported">Exported headphone profiles</string>
     <string name="eq_hp_saved">Saved profile \"%1$s\"</string>
+
+    <string name="notif_action_favorite_add">Add to Favorites</string>
+    <string name="notif_action_favorite_remove">Remove from Favorites</string>
+    <string name="notif_track_index">%1$d of %2$d</string>
+    <string name="notif_sleep_remaining">Sleep %1$s</string>
 </resources>
