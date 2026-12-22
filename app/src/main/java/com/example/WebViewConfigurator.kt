@@ -130,6 +130,10 @@ object WebViewConfigurator {
         // Disable long-press visual noise and configure smooth scrolling
         webView.isLongClickable = true
         webView.scrollBarStyle = View.SCROLLBARS_INSIDE_OVERLAY
+        if (tab == AppTab.MUSIC) {
+            // Prevent top overscroll / pull-to-refresh gestures from reloading the page and stopping audio
+            webView.overScrollMode = View.OVER_SCROLL_NEVER
+        }
 
         // Register JS interface bridge per tab
         if (tab == AppTab.MUSIC) {

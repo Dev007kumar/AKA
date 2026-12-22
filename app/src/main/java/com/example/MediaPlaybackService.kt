@@ -163,6 +163,14 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     val dspTelemetry: StateFlow<DspTelemetry>
         get() = offlinePlayer.dspTelemetry
 
+    private val systemDsp = SystemGlobalDspEngine()
+    private var latestAdvancedEqSettings = AdvancedEqSettings()
+    private var webDspHandlingAudio = false
+    private val _systemDspEngineName = MutableStateFlow("")
+    val systemDspEngineName: StateFlow<String> = _systemDspEngineName.asStateFlow()
+    private val _systemDspActive = MutableStateFlow(false)
+    val systemDspActive: StateFlow<Boolean> = _systemDspActive.asStateFlow()
+
     private val audioDeviceCallback = object : AudioDeviceCallback() {
         override fun onAudioDevicesAdded(addedDevices: Array<out AudioDeviceInfo>?) {
             val previous = _outputDevice.value
@@ -489,7 +497,25 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
     }
 
     fun applyAdvancedEqSettings(settings: AdvancedEqSettings) {
+        latestAdvancedEqSettings = settings
         offlinePlayer.applyAdvancedEqSettings(settings)
+        syncSystemGlobalDsp()
+    }
+
+    fun setWebDspHandlingAudio(handling: Boolean) {
+        if (webDspHandlingAudio == handling) return
+        webDspHandlingAudio = handling
+        syncSystemGlobalDsp()
+    }
+
+    private fun syncSystemGlobalDsp() {
+        val offlinePlaying = _activeSource.value == PlaybackSource.OFFLINE && offlinePlayer.state.value.isPlaying
+        // Process global output mix whenever EQ is enabled and neither ExoPlayer PCM DSP
+        // nor same-origin Web Audio DSP is already processing the active stream.
+        val shouldProcessGlobal = latestAdvancedEqSettings.enabled && !offlinePlaying && !webDspHandlingAudio
+        systemDsp.apply(latestAdvancedEqSettings, shouldProcessGlobal)
+        _systemDspActive.value = systemDsp.isActive
+        _systemDspEngineName.value = if (systemDsp.isActive) systemDsp.engineName else ""
     }
 
     fun setVisualizerActive(active: Boolean) {
@@ -500,6 +526,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
 
     override fun onOfflineTrackStarted(track: LocalTrack) {
         _activeSource.value = PlaybackSource.OFFLINE
+        syncSystemGlobalDsp()
         val artworkSource = track.artworkPath.ifBlank {
             if (track.uriString.startsWith("content://", ignoreCase = true) ||
                 track.uriString.startsWith("/")
@@ -527,6 +554,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         if (isPlaying) {
             _activeSource.value = PlaybackSource.OFFLINE
         }
+        syncSystemGlobalDsp()
         applyPlaybackSideEffects(isPlaying)
     }
 
@@ -581,6 +609,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         } else if (_activeSource.value == PlaybackSource.OFFLINE) {
             return
         }
+        syncSystemGlobalDsp()
         applyPlaybackSideEffects(isPlaying)
     }
 
@@ -1694,6 +1723,7 @@ class MediaPlaybackService : Service(), OfflineAudioPlayer.Listener {
         artworkJob?.cancel()
         artworkCache.evictAll()
         defaultArtworkBitmap = null
+        systemDsp.release()
         offlinePlayer.release()
         releaseWakeLock()
         releaseWifiLock()

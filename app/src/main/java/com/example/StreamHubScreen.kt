@@ -135,6 +135,9 @@ data class MainUiState(
     val eqPresets: List<EqPreset> = AdvancedEqRepository.BUILT_IN_PRESETS,
     val headphoneProfiles: List<HeadphoneProfile> = emptyList(),
     val dspTelemetry: DspTelemetry = DspTelemetry(),
+    val systemDspActive: Boolean = false,
+    val systemDspEngineName: String = "",
+    val linkedFolders: List<LinkedMusicFolder> = emptyList(),
 )
 
 @Composable
@@ -156,6 +159,8 @@ fun StreamHubScreen(
     onAddWebTrackToPlaylist: (String, LocalTrack) -> Unit,
     onDownloadCurrentSong: () -> Unit,
     onImportAudio: () -> Unit,
+    onImportFolder: () -> Unit = {},
+    onRemoveLinkedFolder: (String) -> Unit = {},
     onScanDownloads: () -> Unit,
     onCancelDownload: (DownloadQueueItem) -> Unit,
     onRetryDownload: (DownloadQueueItem) -> Unit,
@@ -208,6 +213,7 @@ fun StreamHubScreen(
 ) {
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showBluetoothSheet by remember { mutableStateOf(false) }
+    var showImportSheet by remember { mutableStateOf(false) }
     var showNowPlayingSheet by remember { mutableStateOf(false) }
     var showUpNextSheet by remember { mutableStateOf(false) }
     var showEffectsSheet by remember { mutableStateOf(false) }
@@ -317,7 +323,7 @@ fun StreamHubScreen(
                             onToggleFavoriteWebTrack = onToggleFavoriteWebTrack,
                             onAddWebTrackToPlaylist = onOpenWebTrackPlaylistPicker,
                             onDownloadCurrentSong = onDownloadCurrentSong,
-                            onImportAudio = onImportAudio,
+                            onImportAudio = { showImportSheet = true },
                             onScanDownloads = onScanDownloads,
                             onEnterPip = onEnterPip,
                         )
@@ -375,7 +381,7 @@ fun StreamHubScreen(
                                 onPlayNext = onPlayNext,
                                 onAddToQueue = onAddToQueue,
                                 onEditTrack = { track -> editTrackTarget = track },
-                                onImportAudio = onImportAudio,
+                                onImportAudio = { showImportSheet = true },
                                 onScanDownloads = onScanDownloads,
                                 onCancelDownload = onCancelDownload,
                                 onRetryDownload = onRetryDownload,
@@ -515,6 +521,17 @@ fun StreamHubScreen(
         )
     }
 
+    if (showImportSheet) {
+        ImportAudioSheet(
+            linkedFolders = uiState.linkedFolders,
+            onDismiss = { showImportSheet = false },
+            onAddFolder = onImportFolder,
+            onPickFiles = onImportAudio,
+            onScanNow = onScanDownloads,
+            onRemoveFolder = onRemoveLinkedFolder,
+        )
+    }
+
     editTrackTarget?.let { target ->
         EditTrackMetadataDialog(
             track = target,
@@ -571,6 +588,8 @@ fun StreamHubScreen(
             headphoneProfiles = uiState.headphoneProfiles,
             telemetry = uiState.dspTelemetry,
             isWebMusicActive = !uiState.offlinePlayer.isPlaying && (uiState.isMusicPlaying || uiState.selectedTab == AppTab.MUSIC),
+            systemDspActive = uiState.systemDspActive,
+            systemDspEngineName = uiState.systemDspEngineName,
             onDismiss = { showAdvancedEqScreen = false },
             onUpdateSettings = onUpdateAdvancedEq,
             onApplyPreset = onApplyEqPreset,

@@ -86,6 +86,8 @@ fun AdvancedEqualizerScreen(
     headphoneProfiles: List<HeadphoneProfile>,
     telemetry: DspTelemetry,
     isWebMusicActive: Boolean,
+    systemDspActive: Boolean = false,
+    systemDspEngineName: String = "",
     onDismiss: () -> Unit,
     onUpdateSettings: (AdvancedEqSettings) -> Unit,
     onApplyPreset: (EqPreset) -> Unit,
@@ -149,11 +151,18 @@ fun AdvancedEqualizerScreen(
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis,
                             )
+                            val engineSubtitle = when {
+                                isWebMusicActive && settings.enabled && systemDspActive && systemDspEngineName.isNotBlank() -> systemDspEngineName
+                                isWebMusicActive && telemetry.webAttached && !telemetry.webCorsBlocked -> "Web Audio DSP Engine"
+                                isWebMusicActive -> "Web Audio / System DSP Engine"
+                                else -> "32-bit Float / PCM16 DSP Engine"
+                            }
                             Text(
-                                text = if (isWebMusicActive) "Web Audio DSP Engine" else "32-bit Float / PCM16 DSP Engine",
+                                text = engineSubtitle,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = colorScheme.onSurfaceVariant,
                                 maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
                             )
                         }
                         Switch(
@@ -264,24 +273,33 @@ fun AdvancedEqualizerScreen(
             verticalArrangement = Arrangement.spacedBy(14.dp),
         ) {
             if (isWebMusicActive && telemetry.webCorsBlocked) {
+                val usingSystemDsp = settings.enabled && systemDspActive
                 Surface(
                     shape = RoundedCornerShape(12.dp),
-                    color = colorScheme.errorContainer.copy(alpha = 0.65f),
-                    border = BorderStroke(1.dp, colorScheme.error.copy(alpha = 0.45f)),
+                    color = if (usingSystemDsp) colorScheme.secondaryContainer.copy(alpha = 0.72f) else colorScheme.errorContainer.copy(alpha = 0.65f),
+                    border = BorderStroke(
+                        1.dp,
+                        if (usingSystemDsp) colorScheme.secondary.copy(alpha = 0.45f) else colorScheme.error.copy(alpha = 0.45f),
+                    ),
                     modifier = Modifier.fillMaxWidth(),
                 ) {
                     Row(modifier = Modifier.padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
                         Icon(
                             Icons.Outlined.Info,
                             contentDescription = null,
-                            tint = colorScheme.onErrorContainer,
+                            tint = if (usingSystemDsp) colorScheme.onSecondaryContainer else colorScheme.onErrorContainer,
                             modifier = Modifier.size(18.dp),
                         )
                         Spacer(Modifier.width(10.dp))
                         Text(
-                            text = "This web audio stream restricts cross-origin audio capture (CORS). Play downloaded or local files in Offline for guaranteed bit-accurate PCM DSP.",
+                            text = if (usingSystemDsp) {
+                                val label = systemDspEngineName.ifBlank { "System DSP" }
+                                "Cross-origin web stream detected — $label is actively processing Preamp, 10-Band EQ, Bass, Compressor & Limiter."
+                            } else {
+                                "This web audio stream restricts cross-origin capture (CORS). Turn on Pro Equalizer to route through System DSP, or play in Offline for full PCM DSP."
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onErrorContainer,
+                            color = if (usingSystemDsp) colorScheme.onSecondaryContainer else colorScheme.onErrorContainer,
                         )
                     }
                 }

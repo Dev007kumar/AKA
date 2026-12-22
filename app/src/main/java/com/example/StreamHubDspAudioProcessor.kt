@@ -9,6 +9,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.abs
 import kotlin.math.exp
 import kotlin.math.ln
@@ -102,8 +103,7 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
     @Volatile
     private var pendingSettings: AdvancedEqSettings = AdvancedEqSettings()
 
-    @Volatile
-    private var pendingVersion: Int = 0
+    private val pendingVersion = AtomicInteger(0)
 
     @Volatile
     private var visualizerActive: Boolean = false
@@ -166,7 +166,7 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
 
     fun updateSettings(settings: AdvancedEqSettings) {
         pendingSettings = settings
-        pendingVersion++
+        pendingVersion.incrementAndGet()
     }
 
     fun setVisualizerActive(active: Boolean) {
@@ -179,10 +179,22 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
     fun currentGainReductionDb(): Float = compGainReductionDb
 
     override fun onConfigure(inputAudioFormat: AudioFormat): AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT || inputAudioFormat.channelCount <= 0) {
+        if (inputAudioFormat.channelCount <= 0 || inputAudioFormat.sampleRate <= 0) {
             return AudioFormat.NOT_SET
         }
-        return inputAudioFormat
+        val supported = inputAudioFormat.encoding == C.ENCODING_PCM_16BIT ||
+            inputAudioFormat.encoding == C.ENCODING_PCM_FLOAT ||
+            inputAudioFormat.encoding == C.ENCODING_PCM_24BIT ||
+            inputAudioFormat.encoding == C.ENCODING_PCM_32BIT
+        if (!supported) {
+            return AudioFormat.NOT_SET
+        }
+        // Always output universal 16-bit PCM so DefaultAudioSink & every AudioTrack accept it cleanly
+        return AudioFormat(
+            inputAudioFormat.sampleRate,
+            inputAudioFormat.channelCount,
+            C.ENCODING_PCM_16BIT,
+        )
     }
 
     override fun onFlush() {
@@ -242,7 +254,7 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
     }
 
     private fun rebuildStagesIfNeeded() {
-        val ver = pendingVersion
+        val ver = pendingVersion.get()
         if (ver == appliedVersion) return
         val s = pendingSettings
         activeSettings = s
@@ -334,13 +346,38 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
         }
     }
 
+    private fun readNormalizedSample(buffer: ByteBuffer, encoding: Int): Double {
+        return when (encoding) {
+            C.ENCODING_PCM_FLOAT -> {
+                val f = buffer.float
+                if (f.isFinite()) f.toDouble().coerceIn(-1.0, 1.0) else 0.0
+            }
+            C.ENCODING_PCM_24BIT -> {
+                val b0 = buffer.get().toInt() and 0xFF
+                val b1 = buffer.get().toInt() and 0xFF
+                val b2 = buffer.get().toInt()
+                ((b2 shl 16) or (b1 shl 8) or b0).toDouble() / 8_388_608.0
+            }
+            C.ENCODING_PCM_32BIT -> {
+                buffer.int.toDouble() / 2_147_483_648.0
+            }
+            else -> buffer.short.toDouble() / 32_768.0
+        }
+    }
+
     override fun queueInput(inputBuffer: ByteBuffer) {
         val remaining = inputBuffer.remaining()
         if (remaining == 0) return
 
         val chCount = max(1, inputAudioFormat.channelCount)
-        val bytesPerFrame = chCount * 2
-        val frameCount = remaining / bytesPerFrame
+        val inputEncoding = inputAudioFormat.encoding
+        val inputBytesPerSample = when (inputEncoding) {
+            C.ENCODING_PCM_FLOAT, C.ENCODING_PCM_32BIT -> 4
+            C.ENCODING_PCM_24BIT -> 3
+            else -> 2
+        }
+        val inputBytesPerFrame = chCount * inputBytesPerSample
+        val frameCount = remaining / inputBytesPerFrame
         if (frameCount <= 0) {
             inputBuffer.position(inputBuffer.limit())
             return
@@ -349,7 +386,8 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
         rebuildStagesIfNeeded()
         initReverbIfNeeded(sampleRate)
 
-        val outBuffer = replaceOutputBuffer(frameCount * bytesPerFrame)
+        val outBytesPerFrame = chCount * 2
+        val outBuffer = replaceOutputBuffer(frameCount * outBytesPerFrame)
         val s = activeSettings
         val bypassed = !s.enabled
 
@@ -385,13 +423,12 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
         val revSmooth = 0.002f
 
         val isStereo = chCount >= 2
-        val invShort = 1.0 / 32768.0
         var localPeak = 0f
         var localMinGr = 0f
 
         for (frame in 0 until frameCount) {
-            var left = inputBuffer.short.toDouble() * invShort
-            var right = if (isStereo) inputBuffer.short.toDouble() * invShort else left
+            var left = readNormalizedSample(inputBuffer, inputEncoding)
+            var right = if (isStereo) readNormalizedSample(inputBuffer, inputEncoding) else left
 
             if (!bypassed) {
                 // Smooth scalars
@@ -549,9 +586,10 @@ class StreamHubDspAudioProcessor : BaseAudioProcessor() {
             if (isStereo) {
                 outBuffer.putShort((outR * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
             }
-            // Pass through any extra surround channels untouched
+            // Pass through any extra surround channels converted to 16-bit PCM
             for (extra in 2 until chCount) {
-                outBuffer.putShort(inputBuffer.short)
+                val extraSample = readNormalizedSample(inputBuffer, inputEncoding).coerceIn(-1.0, 1.0)
+                outBuffer.putShort((extraSample * 32767.0).toInt().coerceIn(-32768, 32767).toShort())
             }
         }
 

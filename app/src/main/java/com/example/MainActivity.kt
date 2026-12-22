@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.IBinder
+import android.provider.DocumentsContract
 import android.util.Base64
 import android.util.Rational
 import java.io.File
@@ -37,7 +38,9 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material3.SnackbarDuration
 import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.SnackbarResult
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
@@ -84,6 +87,7 @@ class MainActivity : ComponentActivity(),
     private var isServiceBound = false
     private var serviceStateJob: Job? = null
     private var webTelemetryJob: Job? = null
+    private var webDspCheckJob: Job? = null
     private var isAdvancedEqVisible = false
     private lateinit var eqRepository: AdvancedEqRepository
     private var notificationPermissionRequested = false
@@ -113,6 +117,29 @@ class MainActivity : ComponentActivity(),
                     val count = repository.importAudioUris(uris)
                     if (count > 0) {
                         showMessage(getString(R.string.offline_imported_count, count))
+                    }
+                }
+            }
+        }
+
+    // Zero-permission SAF folder picker so Scan Downloads / Import Audio can link multiple folders recursively
+    private val scanFolderPickerLauncher =
+        registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { treeUri ->
+            if (treeUri != null) {
+                lifecycleScope.launch {
+                    val added = repository.addScanFolderUri(treeUri)
+                    val message = if (added > 0) {
+                        getString(R.string.offline_scan_folder_added, added)
+                    } else {
+                        getString(R.string.offline_scan_folder_empty)
+                    }
+                    val result = snackbarHostState.showSnackbar(
+                        message = message,
+                        actionLabel = getString(R.string.action_add_another),
+                        duration = SnackbarDuration.Long,
+                    )
+                    if (result == SnackbarResult.ActionPerformed) {
+                        launchScanFolderPicker()
                     }
                 }
             }
@@ -364,6 +391,10 @@ class MainActivity : ComponentActivity(),
             if (isPlaying) {
                 ensureNotificationPermission()
                 ensureServiceStarted()
+                if (uiState.value.advancedEqSettings.enabled) {
+                    WebBridge.applyDspSettings(musicWebView, uiState.value.advancedEqSettings.toJson().toString())
+                }
+                scheduleWebDspStatusCheck(musicWebView)
             }
             mediaService?.updatePlaybackState(isPlaying)
         }
@@ -684,6 +715,13 @@ class MainActivity : ComponentActivity(),
                         WebBridge.requestDownloadCurrentSong(musicWebView)
                     },
                     onImportAudio = ::launchAudioImporter,
+                    onImportFolder = ::launchScanFolderPicker,
+                    onRemoveLinkedFolder = { uriStr ->
+                        lifecycleScope.launch {
+                            repository.removeScanFolderUri(uriStr)
+                            showMessage(getString(R.string.import_folder_removed))
+                        }
+                    },
                     onScanDownloads = ::scanDownloadsManually,
                     onCancelDownload = ::cancelDownloadItem,
                     onRetryDownload = ::retryDownloadItem,
@@ -953,6 +991,7 @@ class MainActivity : ComponentActivity(),
         }
         downloadQueueManager.release()
         webTelemetryJob?.cancel()
+        webDspCheckJob?.cancel()
         if (isServiceBound) {
             serviceStateJob?.cancel()
             mediaService?.setCommandListener(null)
@@ -1171,6 +1210,11 @@ class MainActivity : ComponentActivity(),
                     }
                 }
             }
+            launch {
+                repository.linkedFolders.collect { folders ->
+                    uiState.update { it.copy(linkedFolders = folders) }
+                }
+            }
         }
     }
 
@@ -1178,13 +1222,56 @@ class MainActivity : ComponentActivity(),
         audioPickerLauncher.launch(arrayOf("audio/*"))
     }
 
+    private fun launchScanFolderPicker() {
+        val initialUri = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                DocumentsContract.buildDocumentUri(
+                    "com.android.externalstorage.documents",
+                    "primary:",
+                )
+            }.getOrNull()
+        } else {
+            null
+        }
+        try {
+            scanFolderPickerLauncher.launch(initialUri)
+        } catch (_: Exception) {
+            showMessage(getString(R.string.offline_scan_select_folder_hint))
+        }
+    }
+
     private fun scanDownloadsManually() {
         lifecycleScope.launch {
             val added = repository.scanDownloadedMusic()
-            if (added > 0) {
-                showMessage(getString(R.string.offline_downloads_synced, added))
-            } else {
-                showMessage(getString(R.string.offline_downloads_up_to_date))
+            val hasFolders = repository.hasLinkedScanFolders()
+            when {
+                added > 0 && hasFolders -> {
+                    showMessage(getString(R.string.offline_downloads_synced, added))
+                }
+                added > 0 -> {
+                    val result = snackbarHostState.showSnackbar(
+                        message = getString(R.string.offline_downloads_synced, added),
+                        actionLabel = getString(R.string.action_add_folder),
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (result == SnackbarResult.ActionPerformed) {
+                        launchScanFolderPicker()
+                    }
+                }
+                !hasFolders -> {
+                    showMessage(getString(R.string.offline_scan_select_folder_hint))
+                    launchScanFolderPicker()
+                }
+                else -> {
+                    val result = snackbarHostState.showSnackbar(
+                        message = getString(R.string.offline_downloads_up_to_date),
+                        actionLabel = getString(R.string.action_add_folder),
+                        duration = SnackbarDuration.Short,
+                    )
+                    if (result == SnackbarResult.ActionPerformed) {
+                        launchScanFolderPicker()
+                    }
+                }
             }
         }
     }
@@ -1834,7 +1921,13 @@ class MainActivity : ComponentActivity(),
     }
 
     override fun onPageFinished(tab: AppTab, view: WebView) {
-        // Bridge scripts are automatically injected in WebViewConfigurator
+        if (tab == AppTab.MUSIC) {
+            mediaService?.setWebDspHandlingAudio(false)
+            WebBridge.applyDspSettings(view, uiState.value.advancedEqSettings.toJson().toString())
+            if (uiState.value.advancedEqSettings.enabled) {
+                scheduleWebDspStatusCheck(view)
+            }
+        }
     }
 
     private fun updateTabError(tab: AppTab, errorUrl: String?) {
@@ -1901,6 +1994,16 @@ class MainActivity : ComponentActivity(),
                     if (uiState.value.offlinePlayer.isPlaying || !uiState.value.isMusicPlaying) {
                         uiState.update { it.copy(dspTelemetry = telemetry) }
                     }
+                }
+            }
+            launch {
+                service.systemDspActive.collect { active ->
+                    uiState.update { it.copy(systemDspActive = active) }
+                }
+            }
+            launch {
+                service.systemDspEngineName.collect { name ->
+                    uiState.update { it.copy(systemDspEngineName = name) }
                 }
             }
             launch {
@@ -2069,6 +2172,23 @@ class MainActivity : ComponentActivity(),
         eqRepository.saveSettings(settings)
         mediaService?.applyAdvancedEqSettings(settings)
         WebBridge.applyDspSettings(musicWebView, settings.toJson().toString())
+        if (settings.enabled && !uiState.value.offlinePlayer.isPlaying) {
+            scheduleWebDspStatusCheck(musicWebView)
+        }
+    }
+
+    private fun scheduleWebDspStatusCheck(webView: WebView) {
+        webDspCheckJob?.cancel()
+        webDspCheckJob = lifecycleScope.launch {
+            kotlinx.coroutines.delay(500L)
+            if (uiState.value.offlinePlayer.isPlaying) return@launch
+            WebBridge.pollDspTelemetry(webView) { tel ->
+                if (!uiState.value.offlinePlayer.isPlaying) {
+                    mediaService?.setWebDspHandlingAudio(tel.webAttached && !tel.webCorsBlocked)
+                    uiState.update { it.copy(dspTelemetry = tel) }
+                }
+            }
+        }
     }
 
     private fun setAdvancedEqVisible(visible: Boolean) {
@@ -2085,6 +2205,7 @@ class MainActivity : ComponentActivity(),
                     if (!offlineActive && (uiState.value.isMusicPlaying || uiState.value.selectedTab == AppTab.MUSIC)) {
                         WebBridge.pollDspTelemetry(musicWebView) { tel ->
                             if (!uiState.value.offlinePlayer.isPlaying) {
+                                mediaService?.setWebDspHandlingAudio(tel.webAttached && !tel.webCorsBlocked)
                                 uiState.update { it.copy(dspTelemetry = tel) }
                             }
                         }

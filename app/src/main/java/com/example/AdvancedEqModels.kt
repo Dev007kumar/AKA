@@ -487,4 +487,5 @@ data class DspTelemetry(
     val channelCount: Int = 2,
     val isLive: Boolean = false,
     val webCorsBlocked: Boolean = false,
+    val webAttached: Boolean = false,
 )

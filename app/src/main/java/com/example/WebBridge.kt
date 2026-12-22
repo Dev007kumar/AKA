@@ -425,6 +425,7 @@ class WebBridge(
                                     channelCount = obj.optInt("channelCount", 2),
                                     isLive = obj.optBoolean("isLive", false),
                                     webCorsBlocked = obj.optBoolean("webCorsBlocked", false),
+                                    webAttached = obj.optBoolean("webAttached", false),
                                 ),
                             )
                         } catch (_: Throwable) {
@@ -962,7 +963,41 @@ class WebBridge(
                     return { title: "", artist: "", album: "", artwork: "", url: window.location.href || "" };
                 }
 
+                function isTextInputActive() {
+                    try {
+                        var el = document.activeElement;
+                        if (!el) return false;
+                        var tag = (el.tagName || "").toUpperCase();
+                        if (tag === "INPUT") {
+                            var type = (el.getAttribute("type") || "text").toLowerCase();
+                            return type === "text" || type === "search" || type === "url" || type === "email" || type === "tel" || type === "password" || type === "number";
+                        }
+                        return tag === "TEXTAREA" || !!el.isContentEditable;
+                    } catch (e) {
+                        return false;
+                    }
+                }
+
                 function readMetadata() {
+                    // While typing in a search bar without active audio, avoid expensive DOM fallback scans
+                    if (isTextInputActive() && !anyMediaPlaying()) {
+                        try {
+                            if (navigator.mediaSession && navigator.mediaSession.metadata) {
+                                var m = navigator.mediaSession.metadata;
+                                var mTitle = (m.title || "").trim();
+                                if (mTitle && !isGenericSiteTitle(mTitle)) {
+                                    safePostMeta({
+                                        title: mTitle,
+                                        artist: (m.artist || "").trim(),
+                                        album: (m.album || "").trim(),
+                                        artwork: extractArtwork(m.artwork),
+                                        url: window.location.href || ""
+                                    });
+                                }
+                            }
+                        } catch (e) {}
+                        return;
+                    }
                     var active = readActiveTrackObject();
                     if (active && (active.title || active.artist || active.artwork)) {
                         safePostMeta(active);
@@ -1397,6 +1432,12 @@ class WebBridge(
                 var lastSidebarAvail = null;
                 var lastSidebarOpen = null;
                 var mobileFixTimer = null;
+                var mediaScanTimer = null;
+                var metaReadTimer = null;
+                var lastLayoutWidth = 0;
+                var lastLayoutUrl = "";
+                var lastLayoutFixTime = 0;
+                var lastIntervalScrapeTime = 0;
                 var detectedSidebarEl = null;
 
                 function ensureMobileViewportMeta() {
@@ -1427,9 +1468,13 @@ class WebBridge(
                         var style = document.createElement("style");
                         style.id = "streamhub-mobile-layout-css";
                         style.textContent = [
+                            "html, body {",
+                            "  overscroll-behavior-y: none !important;",
+                            "}",
                             "html.sh-mobile-drawer-enabled, html.sh-mobile-drawer-enabled body {",
                             "  max-width: 100vw !important;",
                             "  overflow-x: hidden !important;",
+                            "  overscroll-behavior-y: none !important;",
                             "}",
                             "html.sh-mobile-drawer-enabled [data-sh-shell='1'] {",
                             "  display: block !important;",
@@ -1446,8 +1491,12 @@ class WebBridge(
                             "  box-sizing: border-box !important;",
                             "  overflow-x: hidden;",
                             "  overflow-x: clip !important;",
+                            "  overscroll-behavior-y: contain !important;",
                             "  flex: 1 1 100% !important;",
                             "  grid-column: 1 / -1 !important;",
+                            "}",
+                            "main, [role='main'] {",
+                            "  overscroll-behavior-y: contain !important;",
                             "}",
                             "html.sh-mobile-drawer-enabled [data-sh-main='1'] * {",
                             "  box-sizing: border-box !important;",
@@ -2241,12 +2290,26 @@ class WebBridge(
                     try {
                         if (isDrawerAnimating) return;
                         ensureMobileViewportMeta();
+                        ensureMobileCss();
                         var vw = window.innerWidth || document.documentElement.clientWidth || 0;
                         var vh = window.innerHeight || document.documentElement.clientHeight || 0;
                         if (vw <= 0 || vh <= 0) return;
 
                         if (vw >= MOBILE_BREAKPOINT) {
+                            lastLayoutWidth = vw;
+                            lastLayoutUrl = window.location.href || "";
                             clearMobileLayoutFix();
+                            return;
+                        }
+
+                        var html = document.documentElement;
+                        var wasEnabled = html.classList.contains("sh-mobile-drawer-enabled");
+                        var currentUrl = window.location.href || "";
+                        var widthChanged = Math.abs(vw - lastLayoutWidth) >= 2;
+                        var urlChanged = currentUrl !== lastLayoutUrl;
+
+                        // Never stall keystrokes or search suggestion updates with heavy layout passes
+                        if (wasEnabled && !widthChanged && !urlChanged && isTextInputActive()) {
                             return;
                         }
 
@@ -2285,13 +2348,24 @@ class WebBridge(
                         }
 
                         ensureBackdrop();
-                        var html = document.documentElement;
-                        var wasEnabled = html.classList.contains("sh-mobile-drawer-enabled");
                         html.classList.add("sh-mobile-drawer-enabled");
 
-                        // Force reflow after detaching sidebar, then collapse any remaining empty left gap
-                        void document.body.offsetHeight;
-                        collapseLeftGap(sidebar, vw, vh);
+                        var needsFullLayoutPass = !wasEnabled || widthChanged || urlChanged;
+                        if (needsFullLayoutPass) {
+                            // Force reflow only when newly detaching the sidebar to prevent layout thrash
+                            if (!wasEnabled && document.body) {
+                                void document.body.offsetHeight;
+                            }
+                            collapseLeftGap(sidebar, vw, vh);
+
+                            // Fix horizontal overflows inside main now that full width is restored
+                            var mainNodes = document.querySelectorAll("[data-sh-main='1'], main, [role='main']");
+                            for (var m = 0; m < mainNodes.length; m++) {
+                                if (!sidebar.contains(mainNodes[m])) {
+                                    fixMainOverflows(mainNodes[m]);
+                                }
+                            }
+                        }
 
                         // Enable transitions only after initial collapsed state is painted (prevents flash-slide on load)
                         if (!wasEnabled) {
@@ -2302,16 +2376,15 @@ class WebBridge(
                             });
                         }
 
-                        // Fix horizontal overflows inside main now that full width is restored
-                        var mainNodes = document.querySelectorAll("[data-sh-main='1'], main, [role='main']");
-                        for (var m = 0; m < mainNodes.length; m++) {
-                            if (!sidebar.contains(mainNodes[m])) {
-                                fixMainOverflows(mainNodes[m]);
-                            }
+                        // Center floating bottom mini-player bar when structural layout changes or bar isn't tagged yet
+                        var hasPlayerBar = !!document.querySelector("[data-sh-player-bar='1'], [data-sh-player-card='1']");
+                        if (needsFullLayoutPass || !hasPlayerBar || anyMediaPlaying()) {
+                            centerFloatingPlayerBar(sidebar, vw, vh);
                         }
 
-                        // Center floating bottom mini-player bar across the full mobile viewport
-                        centerFloatingPlayerBar(sidebar, vw, vh);
+                        lastLayoutWidth = vw;
+                        lastLayoutUrl = currentUrl;
+                        lastLayoutFixTime = Date.now();
 
                         var isOpen = html.classList.contains("sh-drawer-open");
                         if (!wasEnabled) isOpen = false;
@@ -2636,8 +2709,32 @@ class WebBridge(
                 }
 
                 function scheduleMobileLayoutFix(delayMs) {
+                    if (isTextInputActive() && document.documentElement && document.documentElement.classList.contains("sh-mobile-drawer-enabled")) {
+                        return;
+                    }
                     if (mobileFixTimer) clearTimeout(mobileFixTimer);
-                    mobileFixTimer = setTimeout(applyMobileLayoutFix, delayMs || 220);
+                    var wait = delayMs || 280;
+                    var elapsed = Date.now() - lastLayoutFixTime;
+                    if (elapsed < 650 && wait < 420) {
+                        wait = 650 - elapsed;
+                    }
+                    mobileFixTimer = setTimeout(applyMobileLayoutFix, wait);
+                }
+
+                function scheduleMediaScan(delayMs) {
+                    if (mediaScanTimer) return;
+                    mediaScanTimer = setTimeout(function() {
+                        mediaScanTimer = null;
+                        scanMedia();
+                    }, delayMs || 250);
+                }
+
+                function scheduleMetadataRead(delayMs) {
+                    if (metaReadTimer) return;
+                    metaReadTimer = setTimeout(function() {
+                        metaReadTimer = null;
+                        readMetadata();
+                    }, delayMs || 260);
                 }
 
                 hookMediaSession();
@@ -2652,44 +2749,101 @@ class WebBridge(
                 setTimeout(function() { scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 3200);
 
                 window.addEventListener("resize", function() {
-                    scheduleMobileLayoutFix(120);
+                    var vw = window.innerWidth || document.documentElement.clientWidth || 0;
+                    // Ignore height-only resizes caused by the soft keyboard opening/closing during search
+                    if (lastLayoutWidth > 0 && Math.abs(vw - lastLayoutWidth) < 2) {
+                        return;
+                    }
+                    scheduleMobileLayoutFix(180);
                 });
+                document.addEventListener("focusout", function() {
+                    // Catch up layout and metadata gently after the user leaves the search bar
+                    setTimeout(function() {
+                        if (!isTextInputActive()) {
+                            scheduleMetadataRead(120);
+                            scheduleMobileLayoutFix(260);
+                        }
+                    }, 180);
+                }, true);
                 window.addEventListener("popstate", function() {
-                    scheduleMobileLayoutFix(200);
+                    scheduleMobileLayoutFix(220);
                     setTimeout(function() { scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 600);
                 });
                 window.addEventListener("hashchange", function() {
-                    scheduleMobileLayoutFix(200);
+                    scheduleMobileLayoutFix(220);
                     setTimeout(function() { scrapeSitePlaylists(false); scrapeCurrentPlaylistTracks(false); }, 600);
                 });
 
                 try {
-                    var observer = new MutationObserver(function() {
-                        scanMedia();
-                        readMetadata();
-                        scheduleMobileLayoutFix(280);
+                    var observer = new MutationObserver(function(mutations) {
+                        var hasElementChange = false;
+                        for (var mi = 0; mi < mutations.length; mi++) {
+                            var m = mutations[mi];
+                            if (m.addedNodes && m.addedNodes.length > 0) {
+                                for (var ai = 0; ai < m.addedNodes.length; ai++) {
+                                    var node = m.addedNodes[ai];
+                                    if (node && node.nodeType === 1 &&
+                                        node.id !== "sh-drawer-backdrop" &&
+                                        node.id !== "streamhub-mobile-layout-css"
+                                    ) {
+                                        hasElementChange = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (!hasElementChange && m.removedNodes && m.removedNodes.length > 0) {
+                                for (var ri = 0; ri < m.removedNodes.length; ri++) {
+                                    var rNode = m.removedNodes[ri];
+                                    if (rNode && rNode.nodeType === 1 && rNode.id !== "sh-drawer-backdrop") {
+                                        hasElementChange = true;
+                                        break;
+                                    }
+                                }
+                            }
+                            if (hasElementChange) break;
+                        }
+                        if (!hasElementChange) return;
+
+                        scheduleMediaScan(260);
+                        // Skip heavy DOM scans while the user is typing in the search bar
+                        if (isTextInputActive()) {
+                            return;
+                        }
+                        scheduleMetadataRead(260);
+                        scheduleMobileLayoutFix(480);
                         var now = Date.now();
-                        if (now - lastPlaylistScrapeTime > 1200) {
+                        if (now - lastPlaylistScrapeTime > 1800) {
                             lastPlaylistScrapeTime = now;
                             setTimeout(function() {
-                                scrapeSitePlaylists(false);
-                                scrapeCurrentPlaylistTracks(false);
-                            }, 350);
+                                if (!isTextInputActive()) {
+                                    scrapeSitePlaylists(false);
+                                    scrapeCurrentPlaylistTracks(false);
+                                }
+                            }, 450);
                         }
                     });
                     observer.observe(document.documentElement || document.body, { childList: true, subtree: true });
                 } catch (e) {}
 
                 setInterval(function() {
-                    readMetadata();
-                    safePostState(anyMediaPlaying());
-                    scrapeSitePlaylists(false);
-                    scrapeCurrentPlaylistTracks(false);
+                    var typing = isTextInputActive();
+                    var playing = anyMediaPlaying();
+                    if (!typing || playing) {
+                        readMetadata();
+                    }
+                    safePostState(playing);
+                    var now = Date.now();
+                    if (!typing && (now - lastIntervalScrapeTime > 5000)) {
+                        lastIntervalScrapeTime = now;
+                        scrapeSitePlaylists(false);
+                        scrapeCurrentPlaylistTracks(false);
+                    }
                     if (
+                        !typing &&
                         !isDrawerAnimating &&
                         document.documentElement &&
                         document.documentElement.classList.contains("sh-mobile-drawer-enabled") &&
-                        anyMediaPlaying() &&
+                        playing &&
                         !document.querySelector("[data-sh-player-bar='1'], [data-sh-player-card='1']")
                     ) {
                         var vw = window.innerWidth || document.documentElement.clientWidth || 0;
@@ -2982,9 +3136,11 @@ class WebBridge(
                     for (var i = 0; i < list.length; i++) {
                         var el = list[i];
                         if (sourceMap.has(el)) continue;
+                        var srcAttr = el.currentSrc || el.src || "";
+                        // Do NOT attach before a source URL exists, or Chromium will silence later cross-origin playback
+                        if (!srcAttr) continue;
                         try {
-                            var srcAttr = el.currentSrc || el.src || "";
-                            if (srcAttr && srcAttr.indexOf("http") === 0) {
+                            if (srcAttr.indexOf("http") === 0) {
                                 try {
                                     var u = new URL(srcAttr, window.location.href);
                                     if (u.origin !== window.location.origin && !el.crossOrigin) {
@@ -3124,7 +3280,8 @@ class WebBridge(
                                 sampleRateHz: ctx ? ctx.sampleRate : 44100,
                                 channelCount: 2,
                                 isLive: false,
-                                webCorsBlocked: corsBlocked
+                                webCorsBlocked: corsBlocked,
+                                webAttached: false
                             };
                         }
                         var playing = hookedMedia && !hookedMedia.paused && !hookedMedia.ended;
@@ -3138,7 +3295,8 @@ class WebBridge(
                                 sampleRateHz: ctx.sampleRate || 44100,
                                 channelCount: 2,
                                 isLive: false,
-                                webCorsBlocked: false
+                                webCorsBlocked: false,
+                                webAttached: true
                             };
                         }
                         analyser.getByteFrequencyData(freqBuf);
@@ -3177,7 +3335,8 @@ class WebBridge(
                             sampleRateHz: ctx.sampleRate || 44100,
                             channelCount: 2,
                             isLive: true,
-                            webCorsBlocked: false
+                            webCorsBlocked: false,
+                            webAttached: true
                         };
                     }
                 };

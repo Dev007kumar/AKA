@@ -103,22 +103,24 @@ fun OfflineMusicScreen(
     var searchQuery by remember { mutableStateOf("") }
     var sortMode by remember { mutableStateOf(OfflineSortMode.RECENT) }
 
-    val filteredTracks = remember(offlineTracks, searchQuery, sortMode) {
-        val base = if (searchQuery.isBlank()) {
-            offlineTracks
-        } else {
-            val q = searchQuery.trim().lowercase()
-            offlineTracks.filter {
-                it.title.lowercase().contains(q) ||
-                    it.artist.lowercase().contains(q) ||
-                    it.album.lowercase().contains(q)
-            }
-        }
+    val sortedTracks = remember(offlineTracks, sortMode) {
         when (sortMode) {
-            OfflineSortMode.RECENT -> base.sortedByDescending { it.addedAtMs }
-            OfflineSortMode.TITLE -> base.sortedBy { it.title.lowercase() }
-            OfflineSortMode.ARTIST -> base.sortedBy { it.artist.lowercase() }
-            OfflineSortMode.DURATION -> base.sortedByDescending { it.durationMs }
+            OfflineSortMode.RECENT -> offlineTracks.sortedByDescending { it.addedAtMs }
+            OfflineSortMode.TITLE -> offlineTracks.sortedBy { it.title.lowercase() }
+            OfflineSortMode.ARTIST -> offlineTracks.sortedBy { it.artist.lowercase() }
+            OfflineSortMode.DURATION -> offlineTracks.sortedByDescending { it.durationMs }
+        }
+    }
+    val filteredTracks = remember(sortedTracks, searchQuery) {
+        val q = searchQuery.trim()
+        if (q.isEmpty()) {
+            sortedTracks
+        } else {
+            sortedTracks.filter {
+                it.title.contains(q, ignoreCase = true) ||
+                    it.artist.contains(q, ignoreCase = true) ||
+                    it.album.contains(q, ignoreCase = true)
+            }
         }
     }
 
