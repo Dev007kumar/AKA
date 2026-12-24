@@ -334,7 +334,7 @@ class MainActivity : ComponentActivity(),
                         userAgent = pending.userAgent,
                         contentDispositionHint = null,
                         contentLengthHint = 0L,
-                        refererUrl = AppTab.MUSIC.url,
+                        refererUrl = WebUrlConfig.currentUrl(AppTab.MUSIC),
                     )
                     return@launch
                 }
@@ -426,7 +426,7 @@ class MainActivity : ComponentActivity(),
             val resolvedAlbum = album.trim().ifBlank { state.currentTrackAlbum.trim() }
             val safeUrl = pageUrl.takeIf { it.startsWith("https://", ignoreCase = true) }
                 ?: musicWebView.url
-                ?: AppTab.MUSIC.url
+                ?: WebUrlConfig.currentUrl(AppTab.MUSIC)
             lifecycleScope.launch {
                 when (action) {
                     "remove" -> {
@@ -476,7 +476,7 @@ class MainActivity : ComponentActivity(),
             val resolvedAlbum = album.trim().ifBlank { state.currentTrackAlbum.trim() }
             val safeUrl = pageUrl.takeIf { it.startsWith("https://", ignoreCase = true) }
                 ?: musicWebView.url
-                ?: AppTab.MUSIC.url
+                ?: WebUrlConfig.currentUrl(AppTab.MUSIC)
             lifecycleScope.launch {
                 val result = repository.addWebTrackToNamedPlaylist(
                     playlistName = playlistName,
@@ -608,7 +608,7 @@ class MainActivity : ComponentActivity(),
             )
             val referer = musicWebView.url
                 ?.takeIf { it.startsWith("https://", ignoreCase = true) }
-                ?: AppTab.MUSIC.url
+                ?: WebUrlConfig.currentUrl(AppTab.MUSIC)
             onInternalDownloadRequested(
                 url = url,
                 fileName = safeName,
@@ -649,6 +649,7 @@ class MainActivity : ComponentActivity(),
         volumeControlStream = AudioManager.STREAM_MUSIC
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        WebUrlConfig.init(this)
         repository = LocalMusicRepository(this)
         eqRepository = AdvancedEqRepository(this)
         val initialEq = eqRepository.loadSettings()
@@ -659,6 +660,10 @@ class MainActivity : ComponentActivity(),
                 advancedEqSettings = initialEq,
                 eqPresets = initialPresets,
                 headphoneProfiles = initialHeadphones,
+                musicUrl = WebUrlConfig.currentUrl(AppTab.MUSIC),
+                moviesUrl = WebUrlConfig.currentUrl(AppTab.MOVIES),
+                isMusicUrlCustom = WebUrlConfig.isUsingCustomUrl(this, AppTab.MUSIC),
+                isMoviesUrlCustom = WebUrlConfig.isUsingCustomUrl(this, AppTab.MOVIES),
             )
         }
         downloadQueueManager = DownloadQueueManager(this, lifecycleScope)
@@ -892,6 +897,8 @@ class MainActivity : ComponentActivity(),
                     },
                     onImportAutoEq = { importAutoEqLauncher.launch(arrayOf("text/plain", "application/json", "*/*")) },
                     onExportHeadphones = { exportHeadphonesLauncher.launch("streamhub_headphones.json") },
+                    onSaveWebUrl = ::saveCustomWebUrl,
+                    onResetWebUrl = ::resetCustomWebUrl,
                 )
             }
         }
@@ -1056,8 +1063,9 @@ class MainActivity : ComponentActivity(),
             savedInstanceState,
             KEY_MUSIC_WEBVIEW_STATE,
         )
-        if (!musicRestored) {
-            musicWebView.loadUrl(AppTab.MUSIC.url)
+        val restoredMusicHost = musicWebView.url?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }
+        if (!musicRestored || !WebViewConfigurator.isAllowedHost(restoredMusicHost, AppTab.MUSIC)) {
+            musicWebView.loadUrl(WebUrlConfig.currentUrl(AppTab.MUSIC))
         }
 
         val moviesRestored = WebViewConfigurator.restoreState(
@@ -1065,8 +1073,9 @@ class MainActivity : ComponentActivity(),
             savedInstanceState,
             KEY_MOVIES_WEBVIEW_STATE,
         )
-        if (!moviesRestored) {
-            moviesWebView.loadUrl(AppTab.MOVIES.url)
+        val restoredMoviesHost = moviesWebView.url?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }
+        if (!moviesRestored || !WebViewConfigurator.isAllowedHost(restoredMoviesHost, AppTab.MOVIES)) {
+            moviesWebView.loadUrl(WebUrlConfig.currentUrl(AppTab.MOVIES))
         }
     }
 
@@ -1133,7 +1142,45 @@ class MainActivity : ComponentActivity(),
         val tab = uiState.value.selectedTab
         if (!tab.isWebTab) return
         updateTabError(tab, null)
-        activeWebView().loadUrl(tab.url)
+        activeWebView().loadUrl(WebUrlConfig.currentUrl(tab))
+    }
+
+    private fun saveCustomWebUrl(tab: AppTab, rawUrl: String): UrlSaveResult {
+        val result = WebUrlConfig.saveCustomUrl(this, tab, rawUrl)
+        if (result is UrlSaveResult.Success) {
+            applyUpdatedTabUrl(tab, result.url)
+            showMessage(getString(R.string.settings_url_saved, getString(tab.titleRes)))
+        }
+        return result
+    }
+
+    private fun resetCustomWebUrl(tab: AppTab): String {
+        val defaultUrl = WebUrlConfig.resetToDefault(this, tab)
+        applyUpdatedTabUrl(tab, defaultUrl)
+        showMessage(getString(R.string.settings_url_reset, getString(tab.titleRes)))
+        return defaultUrl
+    }
+
+    private fun applyUpdatedTabUrl(tab: AppTab, targetUrl: String) {
+        updateTabError(tab, null)
+        uiState.update { state ->
+            when (tab) {
+                AppTab.MUSIC -> state.copy(
+                    musicUrl = targetUrl,
+                    isMusicUrlCustom = WebUrlConfig.isUsingCustomUrl(this, AppTab.MUSIC),
+                )
+                AppTab.MOVIES -> state.copy(
+                    moviesUrl = targetUrl,
+                    isMoviesUrlCustom = WebUrlConfig.isUsingCustomUrl(this, AppTab.MOVIES),
+                )
+                AppTab.OFFLINE -> state
+            }
+        }
+        when (tab) {
+            AppTab.MUSIC -> if (::musicWebView.isInitialized) musicWebView.loadUrl(targetUrl)
+            AppTab.MOVIES -> if (::moviesWebView.isInitialized) moviesWebView.loadUrl(targetUrl)
+            AppTab.OFFLINE -> Unit
+        }
     }
 
     private fun retryActiveTab() {
@@ -1442,7 +1489,7 @@ class MainActivity : ComponentActivity(),
             var currentUrl = url
             var redirects = 0
             val safeReferer = refererUrl.takeIf { it.startsWith("https://", ignoreCase = true) }
-                ?: AppTab.MUSIC.url
+                ?: WebUrlConfig.currentUrl(AppTab.MUSIC)
             while (redirects < 5) {
                 kotlin.coroutines.coroutineContext.ensureActive()
                 if (!currentUrl.startsWith("https://", ignoreCase = true)) {
@@ -1455,10 +1502,10 @@ class MainActivity : ComponentActivity(),
                     instanceFollowRedirects = false
                     if (userAgent.isNotBlank()) setRequestProperty("User-Agent", userAgent)
                     val cookies = CookieManager.getInstance().getCookie(currentUrl)
-                        ?: CookieManager.getInstance().getCookie(AppTab.MUSIC.url)
+                        ?: CookieManager.getInstance().getCookie(WebUrlConfig.currentUrl(AppTab.MUSIC))
                     if (!cookies.isNullOrBlank()) setRequestProperty("Cookie", cookies)
                     setRequestProperty("Referer", safeReferer)
-                    setRequestProperty("Origin", AppTab.MUSIC.url.trimEnd('/'))
+                    setRequestProperty("Origin", WebUrlConfig.currentOrigin(AppTab.MUSIC))
                     setRequestProperty("Accept", "audio/*,*/*;q=0.8")
                 }
                 val code = conn.responseCode
@@ -1539,7 +1586,7 @@ class MainActivity : ComponentActivity(),
 
     private fun toggleFavoriteWebTrack() {
         val state = uiState.value
-        val fallbackUrl = musicWebView.url ?: AppTab.MUSIC.url
+        val fallbackUrl = musicWebView.url ?: WebUrlConfig.currentUrl(AppTab.MUSIC)
         WebBridge.readActiveTrack(musicWebView) { liveTitle, liveArtist, liveAlbum, liveUrl ->
             val resolvedTitle = liveTitle.trim().ifBlank { state.currentTrackTitle.trim() }
             if (resolvedTitle.isBlank()) {
@@ -1573,7 +1620,7 @@ class MainActivity : ComponentActivity(),
 
     private fun openWebTrackPlaylistPicker() {
         val state = uiState.value
-        val fallbackUrl = musicWebView.url ?: AppTab.MUSIC.url
+        val fallbackUrl = musicWebView.url ?: WebUrlConfig.currentUrl(AppTab.MUSIC)
         WebBridge.readActiveTrack(musicWebView) { liveTitle, liveArtist, liveAlbum, liveUrl ->
             val resolvedTitle = liveTitle.trim().ifBlank { state.currentTrackTitle.trim() }
             if (resolvedTitle.isBlank()) {
@@ -1856,7 +1903,7 @@ class MainActivity : ComponentActivity(),
     }
 
     override fun onPageError(tab: AppTab, isError: Boolean, failedUrl: String?) {
-        updateTabError(tab, if (isError) (failedUrl ?: tab.url) else null)
+        updateTabError(tab, if (isError) (failedUrl ?: WebUrlConfig.currentUrl(tab)) else null)
     }
 
     override fun onExternalLinkError() {

@@ -64,6 +64,7 @@ import androidx.compose.material.icons.outlined.FavoriteBorder
 import androidx.compose.material.icons.outlined.Headphones
 import androidx.compose.material.icons.outlined.Movie
 import androidx.compose.material.icons.outlined.MusicNote
+import androidx.compose.material.icons.outlined.Settings
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -80,6 +81,7 @@ import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.NavigationRailItemDefaults
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.SnackbarHostState
@@ -138,6 +140,10 @@ data class MainUiState(
     val systemDspActive: Boolean = false,
     val systemDspEngineName: String = "",
     val linkedFolders: List<LinkedMusicFolder> = emptyList(),
+    val musicUrl: String = AppTab.MUSIC.url,
+    val moviesUrl: String = AppTab.MOVIES.url,
+    val isMusicUrlCustom: Boolean = false,
+    val isMoviesUrlCustom: Boolean = false,
 )
 
 @Composable
@@ -210,10 +216,13 @@ fun StreamHubScreen(
     onCreateCustomHeadphoneProfile: (String, String) -> Unit = { _, _ -> },
     onImportAutoEq: () -> Unit = {},
     onExportHeadphones: () -> Unit = {},
+    onSaveWebUrl: (AppTab, String) -> UrlSaveResult = { tab, _ -> UrlSaveResult.Success(tab.url) },
+    onResetWebUrl: (AppTab) -> String = { it.url },
 ) {
     var showSleepTimerDialog by remember { mutableStateOf(false) }
     var showBluetoothSheet by remember { mutableStateOf(false) }
     var showImportSheet by remember { mutableStateOf(false) }
+    var showSettingsSheet by remember { mutableStateOf(false) }
     var showNowPlayingSheet by remember { mutableStateOf(false) }
     var showUpNextSheet by remember { mutableStateOf(false) }
     var showEffectsSheet by remember { mutableStateOf(false) }
@@ -314,12 +323,18 @@ fun StreamHubScreen(
                             sleepTimerRemainingSeconds = uiState.sleepTimerRemainingSeconds,
                             outputDevice = uiState.outputDevice,
                             advancedEqEnabled = uiState.advancedEqSettings.enabled,
+                            activeHost = when (uiState.selectedTab) {
+                                AppTab.MUSIC -> WebUrlConfig.currentHost(AppTab.MUSIC)
+                                AppTab.MOVIES -> WebUrlConfig.currentHost(AppTab.MOVIES)
+                                AppTab.OFFLINE -> AppTab.OFFLINE.baseHost
+                            },
                             onReload = onReloadActive,
                             onHome = onHomeActive,
                             onToggleMusicSidebar = onToggleMusicSidebar,
                             onOpenSleepTimer = { showSleepTimerDialog = true },
                             onOpenBluetoothControls = { showBluetoothSheet = true },
                             onOpenAdvancedEq = { showAdvancedEqScreen = true },
+                            onOpenSettings = { showSettingsSheet = true },
                             onToggleFavoriteWebTrack = onToggleFavoriteWebTrack,
                             onAddWebTrackToPlaylist = onOpenWebTrackPlaylistPicker,
                             onDownloadCurrentSong = onDownloadCurrentSong,
@@ -363,8 +378,13 @@ fun StreamHubScreen(
                             modifier = Modifier.fillMaxSize(),
                         ) {
                             OfflineErrorOverlay(
-                                failedUrl = activeErrorUrl ?: uiState.selectedTab.url,
+                                failedUrl = activeErrorUrl ?: when (uiState.selectedTab) {
+                                    AppTab.MUSIC -> uiState.musicUrl
+                                    AppTab.MOVIES -> uiState.moviesUrl
+                                    AppTab.OFFLINE -> ""
+                                },
                                 onRetry = onRetryActive,
+                                onOpenSettings = { showSettingsSheet = true },
                             )
                         }
 
@@ -532,6 +552,22 @@ fun StreamHubScreen(
         )
     }
 
+    if (showSettingsSheet) {
+        SettingsSheet(
+            musicUrl = uiState.musicUrl,
+            moviesUrl = uiState.moviesUrl,
+            isMusicCustom = uiState.isMusicUrlCustom,
+            isMoviesCustom = uiState.isMoviesUrlCustom,
+            advancedEqEnabled = uiState.advancedEqSettings.enabled,
+            outputInfo = uiState.outputDevice,
+            onDismiss = { showSettingsSheet = false },
+            onSaveUrl = onSaveWebUrl,
+            onResetUrl = onResetWebUrl,
+            onOpenAdvancedEq = { showAdvancedEqScreen = true },
+            onOpenBluetoothControls = { showBluetoothSheet = true },
+        )
+    }
+
     editTrackTarget?.let { target ->
         EditTrackMetadataDialog(
             track = target,
@@ -624,12 +660,14 @@ private fun StreamHubTopBar(
     sleepTimerRemainingSeconds: Int?,
     outputDevice: AudioOutputInfo,
     advancedEqEnabled: Boolean,
+    activeHost: String,
     onReload: () -> Unit,
     onHome: () -> Unit,
     onToggleMusicSidebar: () -> Unit,
     onOpenSleepTimer: () -> Unit,
     onOpenBluetoothControls: () -> Unit,
     onOpenAdvancedEq: () -> Unit,
+    onOpenSettings: () -> Unit,
     onToggleFavoriteWebTrack: () -> Unit,
     onAddWebTrackToPlaylist: () -> Unit,
     onDownloadCurrentSong: () -> Unit,
@@ -659,6 +697,8 @@ private fun StreamHubTopBar(
                 val hideSubtitle = maxWidth < 400.dp
                 val collapseMusicPlaylist = selectedTab == AppTab.MUSIC && maxWidth < 380.dp
                 val collapseMusicSecondary = selectedTab == AppTab.MUSIC && maxWidth < 460.dp
+                val collapseOfflineSecondary = selectedTab == AppTab.OFFLINE && maxWidth < 430.dp
+                val showOverflowMenu = collapseMusicSecondary || collapseOfflineSecondary
                 val showMusicDrawerButton = selectedTab == AppTab.MUSIC && hasMusicDrawer
 
                 Row(
@@ -730,7 +770,7 @@ private fun StreamHubTopBar(
                         )
                         if (!hideSubtitle) {
                             Text(
-                                text = selectedTab.baseHost,
+                                text = activeHost,
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                 maxLines = 1,
@@ -810,46 +850,48 @@ private fun StreamHubTopBar(
                                 modifier = Modifier.size(22.dp),
                             )
                         }
-                        if (sleepTimerRemainingSeconds != null) {
-                            Surface(
-                                onClick = onOpenSleepTimer,
-                                shape = RoundedCornerShape(16.dp),
-                                color = MaterialTheme.colorScheme.secondaryContainer,
-                                modifier = Modifier
-                                    .padding(end = 2.dp)
-                                    .testTag("sleep_timer_badge"),
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
+                        if (!collapseOfflineSecondary) {
+                            if (sleepTimerRemainingSeconds != null) {
+                                Surface(
+                                    onClick = onOpenSleepTimer,
+                                    shape = RoundedCornerShape(16.dp),
+                                    color = MaterialTheme.colorScheme.secondaryContainer,
+                                    modifier = Modifier
+                                        .padding(end = 2.dp)
+                                        .testTag("sleep_timer_badge"),
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Filled.Bedtime,
+                                            contentDescription = stringResource(R.string.action_sleep_timer),
+                                            tint = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            modifier = Modifier.size(14.dp),
+                                        )
+                                        Spacer(modifier = Modifier.width(4.dp))
+                                        Text(
+                                            text = formatCountdown(sleepTimerRemainingSeconds),
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSecondaryContainer,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1,
+                                        )
+                                    }
+                                }
+                            } else {
+                                IconButton(
+                                    onClick = onOpenSleepTimer,
+                                    modifier = Modifier.testTag("sleep_timer_button"),
                                 ) {
                                     Icon(
-                                        imageVector = Icons.Filled.Bedtime,
+                                        imageVector = Icons.Outlined.Bedtime,
                                         contentDescription = stringResource(R.string.action_sleep_timer),
-                                        tint = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        modifier = Modifier.size(14.dp),
-                                    )
-                                    Spacer(modifier = Modifier.width(4.dp))
-                                    Text(
-                                        text = formatCountdown(sleepTimerRemainingSeconds),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        color = MaterialTheme.colorScheme.onSecondaryContainer,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1,
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        modifier = Modifier.size(22.dp),
                                     )
                                 }
-                            }
-                        } else {
-                            IconButton(
-                                onClick = onOpenSleepTimer,
-                                modifier = Modifier.testTag("sleep_timer_button"),
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Outlined.Bedtime,
-                                    contentDescription = stringResource(R.string.action_sleep_timer),
-                                    tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                                    modifier = Modifier.size(22.dp),
-                                )
                             }
                         }
                     }
@@ -923,8 +965,23 @@ private fun StreamHubTopBar(
                         }
                     }
 
-                    // Overflow menu for secondary Music actions on very narrow phones (< 360dp)
-                    if (collapseMusicSecondary) {
+                    // Direct Settings button when there is room in the top bar
+                    if (!showOverflowMenu) {
+                        IconButton(
+                            onClick = onOpenSettings,
+                            modifier = Modifier.testTag("settings_button"),
+                        ) {
+                            Icon(
+                                imageVector = Icons.Outlined.Settings,
+                                contentDescription = stringResource(R.string.action_settings),
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.size(22.dp),
+                            )
+                        }
+                    }
+
+                    // Overflow menu for secondary actions on narrow phones
+                    if (showOverflowMenu) {
                         Box {
                             IconButton(
                                 onClick = { overflowExpanded = true },
@@ -937,13 +994,13 @@ private fun StreamHubTopBar(
                                         tint = MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.size(22.dp),
                                     )
-                                    if (sleepTimerRemainingSeconds != null || outputDevice.isBluetooth) {
+                                    if (sleepTimerRemainingSeconds != null || (collapseMusicSecondary && outputDevice.isBluetooth)) {
                                         Box(
                                             modifier = Modifier
                                                 .size(7.dp)
                                                 .clip(CircleShape)
                                                 .background(
-                                                    if (outputDevice.isBluetooth) MaterialTheme.colorScheme.primary
+                                                    if (collapseMusicSecondary && outputDevice.isBluetooth) MaterialTheme.colorScheme.primary
                                                     else MaterialTheme.colorScheme.secondary,
                                                 )
                                                 .align(Alignment.TopEnd),
@@ -970,33 +1027,35 @@ private fun StreamHubTopBar(
                                         },
                                     )
                                 }
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.action_pro_equalizer)) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = Icons.Filled.GraphicEq,
-                                            contentDescription = null,
-                                            tint = if (advancedEqEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
-                                        )
-                                    },
-                                    onClick = {
-                                        overflowExpanded = false
-                                        onOpenAdvancedEq()
-                                    },
-                                )
-                                DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.action_bluetooth_controls)) },
-                                    leadingIcon = {
-                                        Icon(
-                                            imageVector = if (outputDevice.isBluetooth) Icons.Filled.BluetoothAudio else Icons.Outlined.Headphones,
-                                            contentDescription = null,
-                                        )
-                                    },
-                                    onClick = {
-                                        overflowExpanded = false
-                                        onOpenBluetoothControls()
-                                    },
-                                )
+                                if (collapseMusicSecondary) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.action_pro_equalizer)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = Icons.Filled.GraphicEq,
+                                                contentDescription = null,
+                                                tint = if (advancedEqEnabled) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            )
+                                        },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onOpenAdvancedEq()
+                                        },
+                                    )
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.action_bluetooth_controls)) },
+                                        leadingIcon = {
+                                            Icon(
+                                                imageVector = if (outputDevice.isBluetooth) Icons.Filled.BluetoothAudio else Icons.Outlined.Headphones,
+                                                contentDescription = null,
+                                            )
+                                        },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onOpenBluetoothControls()
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
                                     text = {
                                         Text(
@@ -1018,14 +1077,26 @@ private fun StreamHubTopBar(
                                         onOpenSleepTimer()
                                     },
                                 )
+                                if (collapseMusicSecondary) {
+                                    DropdownMenuItem(
+                                        text = { Text(stringResource(R.string.action_home)) },
+                                        leadingIcon = {
+                                            Icon(imageVector = Icons.Filled.Home, contentDescription = null)
+                                        },
+                                        onClick = {
+                                            overflowExpanded = false
+                                            onHome()
+                                        },
+                                    )
+                                }
                                 DropdownMenuItem(
-                                    text = { Text(stringResource(R.string.action_home)) },
+                                    text = { Text(stringResource(R.string.action_settings)) },
                                     leadingIcon = {
-                                        Icon(imageVector = Icons.Filled.Home, contentDescription = null)
+                                        Icon(imageVector = Icons.Outlined.Settings, contentDescription = null)
                                     },
                                     onClick = {
                                         overflowExpanded = false
-                                        onHome()
+                                        onOpenSettings()
                                     },
                                 )
                             }
@@ -1208,6 +1279,7 @@ private fun tabIcon(tab: AppTab, selected: Boolean) = when (tab) {
 private fun OfflineErrorOverlay(
     failedUrl: String,
     onRetry: () -> Unit,
+    onOpenSettings: () -> Unit,
 ) {
     BoxWithConstraints(
         modifier = Modifier
@@ -1271,29 +1343,54 @@ private fun OfflineErrorOverlay(
                     )
                 }
                 Spacer(modifier = Modifier.height(sectionGap))
-                Button(
-                    onClick = onRetry,
-                    modifier = Modifier
-                        .height(50.dp)
-                        .testTag("retry_button"),
-                    shape = RoundedCornerShape(14.dp),
-                    colors = ButtonDefaults.buttonColors(
-                        containerColor = MaterialTheme.colorScheme.primary,
-                        contentColor = Color.White,
-                    ),
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    Icon(
-                        imageVector = Icons.Filled.Refresh,
-                        contentDescription = null,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(modifier = Modifier.width(8.dp))
-                    Text(
-                        text = stringResource(R.string.action_retry),
-                        style = MaterialTheme.typography.labelLarge,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                    )
+                    Button(
+                        onClick = onRetry,
+                        modifier = Modifier
+                            .height(50.dp)
+                            .testTag("retry_button"),
+                        shape = RoundedCornerShape(14.dp),
+                        colors = ButtonDefaults.buttonColors(
+                            containerColor = MaterialTheme.colorScheme.primary,
+                            contentColor = Color.White,
+                        ),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Filled.Refresh,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(
+                            text = stringResource(R.string.action_retry),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onOpenSettings,
+                        modifier = Modifier
+                            .height(50.dp)
+                            .testTag("error_change_url_button"),
+                        shape = RoundedCornerShape(14.dp),
+                    ) {
+                        Icon(
+                            imageVector = Icons.Outlined.Settings,
+                            contentDescription = null,
+                            modifier = Modifier.size(18.dp),
+                        )
+                        Spacer(modifier = Modifier.width(6.dp))
+                        Text(
+                            text = stringResource(R.string.action_change_url),
+                            style = MaterialTheme.typography.labelLarge,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                        )
+                    }
                 }
             }
         }

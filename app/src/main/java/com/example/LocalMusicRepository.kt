@@ -808,7 +808,7 @@ class LocalMusicRepository(private val context: Context) {
                 title = cleanTitle,
                 artist = cleanArtist,
                 album = album.trim(),
-                uriString = url.ifBlank { AppTab.MUSIC.url },
+                uriString = url.ifBlank { WebUrlConfig.currentUrl(AppTab.MUSIC) },
                 isDownloaded = false,
                 isWebBookmark = true,
             ).also { created ->
@@ -852,7 +852,7 @@ class LocalMusicRepository(private val context: Context) {
                     title = cleanTitle,
                     artist = cleanArtist,
                     album = album.trim(),
-                    uriString = url.ifBlank { AppTab.MUSIC.url },
+                    uriString = url.ifBlank { WebUrlConfig.currentUrl(AppTab.MUSIC) },
                     isDownloaded = false,
                     isWebBookmark = true,
                 ).also { created ->
@@ -932,7 +932,7 @@ class LocalMusicRepository(private val context: Context) {
                 title = cleanTitle,
                 artist = cleanArtist,
                 album = album.trim(),
-                uriString = url.ifBlank { AppTab.MUSIC.url },
+                uriString = url.ifBlank { WebUrlConfig.currentUrl(AppTab.MUSIC) },
                 isDownloaded = false,
                 isWebBookmark = true,
             ).also { created ->
@@ -1121,7 +1121,7 @@ class LocalMusicRepository(private val context: Context) {
                 if (tTitle.isBlank()) continue
                 val tArtist = item.artist.trim().ifBlank { "StreamHub Music" }
                 val tUrl = item.url.trim().takeIf { it.startsWith("https://", ignoreCase = true) }
-                    ?: cleanUrl.ifBlank { AppTab.MUSIC.url }
+                    ?: cleanUrl.ifBlank { WebUrlConfig.currentUrl(AppTab.MUSIC) }
 
                 val existingTrack = tracksMutable.firstOrNull {
                     it.isWebBookmark &&
@@ -1476,7 +1476,7 @@ class LocalMusicRepository(private val context: Context) {
                         title = title,
                         artist = artist,
                         album = album,
-                        uriString = uriStr.ifBlank { AppTab.MUSIC.url },
+                        uriString = uriStr.ifBlank { WebUrlConfig.currentUrl(AppTab.MUSIC) },
                         durationMs = duration,
                         isWebBookmark = true,
                     )

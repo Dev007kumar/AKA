@@ -186,7 +186,8 @@ object WebViewConfigurator {
                         contentDisposition = null,
                         mimeType = null,
                     )
-                    val referer = view.url?.takeIf { it.startsWith("https://", ignoreCase = true) } ?: tab.url
+                    val referer = view.url?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                        ?: WebUrlConfig.currentUrl(tab)
                     val handledInternally = callbacks.onInternalDownloadRequested(
                         url = urlStr,
                         fileName = resolvedName,
@@ -292,13 +293,14 @@ object WebViewConfigurator {
                     "StreamHubWeb",
                     "Blocked untrusted SSL cert on ${tab.id}: code=${error.primaryError} host=${errorHost ?: "unknown"}",
                 )
+                val activeTabUrl = WebUrlConfig.currentUrl(tab)
                 val isMainFrameHost = errorHost != null && isAllowedHost(errorHost, tab) &&
-                    (view.url.isNullOrBlank() || errorUrl == view.url || errorUrl.trimEnd('/') == tab.url.trimEnd('/'))
+                    (view.url.isNullOrBlank() || errorUrl == view.url || errorUrl.trimEnd('/') == activeTabUrl.trimEnd('/'))
                 if (isMainFrameHost) {
                     callbacks.onPageError(
                         tab = tab,
                         isError = true,
-                        failedUrl = errorUrl.ifBlank { tab.url },
+                        failedUrl = errorUrl.ifBlank { activeTabUrl },
                     )
                 }
             }
@@ -310,7 +312,7 @@ object WebViewConfigurator {
                 callbacks.onPageError(
                     tab = tab,
                     isError = true,
-                    failedUrl = view.url ?: tab.url,
+                    failedUrl = view.url ?: WebUrlConfig.currentUrl(tab),
                 )
                 return true
             }
@@ -338,7 +340,7 @@ object WebViewConfigurator {
     fun isAllowedHost(host: String?, tab: AppTab): Boolean {
         if (host.isNullOrBlank()) return false
         val normalized = host.lowercase(Locale.ROOT).removePrefix("www.")
-        val target = tab.baseHost.lowercase(Locale.ROOT).removePrefix("www.")
+        val target = WebUrlConfig.currentHost(tab)
         return normalized == target || normalized.endsWith(".$target")
     }
 
@@ -513,7 +515,7 @@ object WebViewConfigurator {
                 )
                 val referer = webView.url
                     ?.takeIf { it.startsWith("https://", ignoreCase = true) }
-                    ?: tab.url
+                    ?: WebUrlConfig.currentUrl(tab)
                 val handledInternally = callbacks.onInternalDownloadRequested(
                     url = url,
                     fileName = safeFileName,

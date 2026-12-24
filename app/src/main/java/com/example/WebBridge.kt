@@ -794,7 +794,8 @@ class WebBridge(
                         low === "apple music" ||
                         low === "am-hook" ||
                         low === "streamhub" ||
-                        low === "music.ak1ra.de5.net" ||
+                        low === "music.1412520.xyz" ||
+                        low === String(window.location.hostname || "").toLowerCase() ||
                         low === "home" ||
                         low === "new" ||
                         low === "radio" ||
