@@ -420,16 +420,23 @@ class LocalMusicRepository(private val context: Context) {
                 addedCount++
             }
 
-            // Prune downloaded file:// entries whose underlying files were deleted or are invalid error payloads
+            // Prune deleted/invalid downloaded files AND previously scanned system ringtones / demo clips
             val pruned = currentList.filter { track ->
-                if (track.isDownloaded && track.uriString.startsWith("file://")) {
-                    val path = Uri.parse(track.uriString).path
-                    val file = path?.let { File(it) }
-                    file != null && file.exists() && file.length() > 0L &&
-                        !looksLikeTextErrorPage(file) && hasPlayableAudioTrack(file)
-                } else {
-                    true
+                val keep = when {
+                    track.isWebBookmark -> true
+                    isSystemRingOrDemoTrack(track) -> false
+                    track.isDownloaded && track.uriString.startsWith("file://") -> {
+                        val path = Uri.parse(track.uriString).path
+                        val file = path?.let { File(it) }
+                        file != null && file.exists() && file.length() > 0L &&
+                            !looksLikeTextErrorPage(file) && hasPlayableAudioTrack(file)
+                    }
+                    else -> true
                 }
+                if (!keep && track.artworkPath.isNotBlank()) {
+                    deleteOwnedArtwork(track.artworkPath)
+                }
+                keep
             }
 
             if (addedCount > 0 || pruned.size != _tracks.value.size) {
@@ -438,6 +445,71 @@ class LocalMusicRepository(private val context: Context) {
             }
             addedCount
         }
+    }
+
+    private fun deleteOwnedArtwork(artworkPath: String) {
+        runCatching {
+            val artFile = File(artworkPath)
+            if (artFile.exists() && artFile.parentFile?.absolutePath == artworkDir.absolutePath) {
+                artFile.delete()
+            }
+        }
+    }
+
+    private fun hasExcludedAudioPath(rawPath: String): Boolean {
+        val decoded = runCatching { Uri.decode(rawPath) }.getOrDefault(rawPath)
+            .lowercase(Locale.ROOT)
+        return decoded.contains("/ringtones/") ||
+            decoded.contains("/notifications/") ||
+            decoded.contains("/alarms/") ||
+            decoded.contains(":ringtones") ||
+            decoded.contains(":notifications") ||
+            decoded.contains(":alarms") ||
+            decoded.contains("/system/media/")
+    }
+
+    private fun isSystemRingOrDemoTrack(track: LocalTrack): Boolean {
+        if (hasExcludedAudioPath(track.uriString)) return true
+
+        if (track.isDownloaded && track.uriString.startsWith("content://media/")) {
+            if (track.durationMs in 1L until MIN_MUSIC_DURATION_MS) return true
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                return try {
+                    val uri = Uri.parse(track.uriString)
+                    val projection = arrayOf(
+                        MediaStore.Audio.Media.IS_MUSIC,
+                        MediaStore.Audio.Media.IS_RINGTONE,
+                        MediaStore.Audio.Media.IS_NOTIFICATION,
+                        MediaStore.Audio.Media.IS_ALARM,
+                        MediaStore.Audio.Media.DURATION,
+                        MediaStore.Audio.Media.RELATIVE_PATH,
+                    )
+                    context.contentResolver.query(uri, projection, null, null, null)?.use { cursor ->
+                        if (!cursor.moveToFirst()) return false
+                        val isMusic = cursor.getColumnIndex(MediaStore.Audio.Media.IS_MUSIC)
+                            .let { if (it >= 0) cursor.getInt(it) else 0 }
+                        val isRingtone = cursor.getColumnIndex(MediaStore.Audio.Media.IS_RINGTONE)
+                            .let { if (it >= 0) cursor.getInt(it) else 0 }
+                        val isNotification = cursor.getColumnIndex(MediaStore.Audio.Media.IS_NOTIFICATION)
+                            .let { if (it >= 0) cursor.getInt(it) else 0 }
+                        val isAlarm = cursor.getColumnIndex(MediaStore.Audio.Media.IS_ALARM)
+                            .let { if (it >= 0) cursor.getInt(it) else 0 }
+                        val duration = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
+                            .let { if (it >= 0) cursor.getLong(it) else 0L }
+                        val relPath = cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
+                            .let { if (it >= 0) cursor.getString(it).orEmpty() else "" }
+
+                        val isNonMusicType = isMusic == 0 || isRingtone != 0 || isNotification != 0 || isAlarm != 0
+                        val isTooShort = duration in 1L until MIN_MUSIC_DURATION_MS
+                        val isNotStreamHubFolder = !relPath.contains("StreamHub", ignoreCase = true)
+                        isNonMusicType || isTooShort || isNotStreamHubFolder || hasExcludedAudioPath(relPath)
+                    } ?: false
+                } catch (_: Exception) {
+                    false
+                }
+            }
+        }
+        return false
     }
 
     private fun collectAudioFilesRecursively(
@@ -457,9 +529,12 @@ class LocalMusicRepository(private val context: Context) {
             val name = child.name
             if (name.startsWith(".")) continue
             if (child.isDirectory) {
+                if (name.lowercase(Locale.ROOT) in EXCLUDED_FOLDER_NAMES) continue
                 collectAudioFilesRecursively(child, maxDepth - 1, out)
             } else if (child.isFile && isAudioFileName(name) && child.length() > 0L) {
-                out.add(child)
+                if (!hasExcludedAudioPath(child.absolutePath)) {
+                    out.add(child)
+                }
             }
         }
     }
@@ -480,10 +555,19 @@ class LocalMusicRepository(private val context: Context) {
             MediaStore.Audio.Media.DURATION,
             MediaStore.Audio.Media.SIZE,
             MediaStore.Audio.Media.MIME_TYPE,
+            MediaStore.Audio.Media.RELATIVE_PATH,
         )
+        // Only pull full-length music files saved in StreamHub folders (never system ringtones/notifications/alarms)
+        val selection = "${MediaStore.Audio.Media.IS_MUSIC} = 1" +
+            " AND ${MediaStore.Audio.Media.IS_RINGTONE} = 0" +
+            " AND ${MediaStore.Audio.Media.IS_NOTIFICATION} = 0" +
+            " AND ${MediaStore.Audio.Media.IS_ALARM} = 0" +
+            " AND ${MediaStore.Audio.Media.DURATION} >= ?" +
+            " AND ${MediaStore.Audio.Media.RELATIVE_PATH} LIKE ?"
+        val selectionArgs = arrayOf(MIN_MUSIC_DURATION_MS.toString(), "%StreamHub%")
         val sortOrder = "${MediaStore.Audio.Media.DATE_ADDED} DESC"
         try {
-            context.contentResolver.query(collection, projection, null, null, sortOrder)?.use { cursor ->
+            context.contentResolver.query(collection, projection, selection, selectionArgs, sortOrder)?.use { cursor ->
                 val idIdx = cursor.getColumnIndex(MediaStore.Audio.Media._ID)
                 val nameIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DISPLAY_NAME)
                 val titleIdx = cursor.getColumnIndex(MediaStore.Audio.Media.TITLE)
@@ -492,13 +576,16 @@ class LocalMusicRepository(private val context: Context) {
                 val durIdx = cursor.getColumnIndex(MediaStore.Audio.Media.DURATION)
                 val sizeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.SIZE)
                 val mimeIdx = cursor.getColumnIndex(MediaStore.Audio.Media.MIME_TYPE)
+                val relPathIdx = cursor.getColumnIndex(MediaStore.Audio.Media.RELATIVE_PATH)
 
                 while (cursor.moveToNext() && out.size < MAX_SCAN_TRACKS_PER_PASS) {
                     val id = if (idIdx >= 0) cursor.getLong(idIdx) else continue
                     val displayName = if (nameIdx >= 0) cursor.getString(nameIdx).orEmpty() else ""
                     val mime = if (mimeIdx >= 0) cursor.getString(mimeIdx) else null
                     val size = if (sizeIdx >= 0) cursor.getLong(sizeIdx) else 0L
+                    val relPath = if (relPathIdx >= 0) cursor.getString(relPathIdx).orEmpty() else ""
                     if (size <= 0L || !isAudioDownload(displayName, mime)) continue
+                    if (hasExcludedAudioPath(relPath)) continue
 
                     val itemUri = Uri.withAppendedPath(collection, id.toString())
                     val uriString = itemUri.toString()
@@ -510,6 +597,7 @@ class LocalMusicRepository(private val context: Context) {
                     val rawArtist = if (artistIdx >= 0) cursor.getString(artistIdx).orEmpty() else ""
                     val rawAlbum = if (albumIdx >= 0) cursor.getString(albumIdx).orEmpty() else ""
                     val durationMs = if (durIdx >= 0) cursor.getLong(durIdx).coerceAtLeast(0L) else 0L
+                    if (durationMs in 1L until MIN_MUSIC_DURATION_MS) continue
                     val fallbackTitle = displayName.substringBeforeLast('.').ifBlank { "Audio Track" }
 
                     out.add(
@@ -582,13 +670,14 @@ class LocalMusicRepository(private val context: Context) {
                         val size = if (sizeIdx >= 0 && !cursor.isNull(sizeIdx)) cursor.getLong(sizeIdx) else 0L
 
                         if (mime == DocumentsContract.Document.MIME_TYPE_DIR) {
-                            if (depth < MAX_SAF_SCAN_DEPTH) {
+                            if (depth < MAX_SAF_SCAN_DEPTH && displayName.lowercase(Locale.ROOT) !in EXCLUDED_FOLDER_NAMES) {
                                 queue.add(docId to (depth + 1))
                             }
                             continue
                         }
 
                         if (!isAudioDownload(displayName, mime)) continue
+                        if (hasExcludedAudioPath(docId)) continue
                         val hasSize = sizeIdx >= 0 && !cursor.isNull(sizeIdx)
                         if (hasSize && size <= 0L) continue
 
@@ -604,6 +693,11 @@ class LocalMusicRepository(private val context: Context) {
                             fallbackTitle = fallbackTitle,
                             isDownloaded = false,
                         )
+                        // Skip short ringtones, notification chimes, and sound effects (< 15s)
+                        if (track.durationMs in 1L until MIN_MUSIC_DURATION_MS) {
+                            if (track.artworkPath.isNotBlank()) deleteOwnedArtwork(track.artworkPath)
+                            continue
+                        }
                         out.add(track)
                         knownUris.add(uriString)
                         if (dedupKey != null) knownFileKeys.add(dedupKey)
@@ -1667,6 +1761,19 @@ class LocalMusicRepository(private val context: Context) {
         private const val KEY_LINKED_SCAN_FOLDERS = "linked_scan_folders"
         private const val MAX_SAF_SCAN_DEPTH = 4
         private const val MAX_SCAN_TRACKS_PER_PASS = 500
+        private const val MIN_MUSIC_DURATION_MS = 15_000L
+        private val EXCLUDED_FOLDER_NAMES = setOf(
+            "android",
+            "ringtones",
+            "notifications",
+            "alarms",
+            "ui",
+            "system",
+            "callrecordings",
+            "call_rec",
+            "voicerecorder",
+            "soundrecorder",
+        )
 
         private val AUDIO_EXTENSIONS = setOf("mp3", "m4a", "aac", "flac", "wav", "ogg", "opus", "webm")
 
