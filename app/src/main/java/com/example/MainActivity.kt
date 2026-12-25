@@ -1916,6 +1916,70 @@ class MainActivity : ComponentActivity(),
         updateTabError(tab, if (isError) (failedUrl ?: WebUrlConfig.currentUrl(tab)) else null)
     }
 
+    override fun onRenderProcessGone(tab: AppTab, failedUrl: String?) {
+        runOnUiThread {
+            if (isFinishing || isDestroyed || !::webViewContainer.isInitialized) return@runOnUiThread
+            recreateWebView(tab, failedUrl)
+        }
+    }
+
+    private fun recreateWebView(tab: AppTab, recoverUrl: String?) {
+        val oldView = if (tab == AppTab.MUSIC) musicWebView else moviesWebView
+        val oldIndex = webViewContainer.indexOfChild(oldView)
+        webViewContainer.removeView(oldView)
+        try {
+            oldView.stopLoading()
+            oldView.destroy()
+        } catch (_: Exception) {
+            // Best-effort cleanup of terminated WebView renderer
+        }
+
+        val freshView = BackgroundFriendlyWebView(this, keepAliveInBackground = false).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.MATCH_PARENT,
+            )
+            setLayerType(View.LAYER_TYPE_NONE, null)
+            visibility = if (uiState.value.selectedTab == tab) View.VISIBLE else View.GONE
+        }
+
+        val bridge = WebBridge(if (tab == AppTab.MUSIC) musicBridgeListener else moviesBridgeListener)
+        WebViewConfigurator.configure(
+            context = this,
+            webView = freshView,
+            tab = tab,
+            bridge = bridge,
+            callbacks = this,
+        )
+
+        if (tab == AppTab.MUSIC) {
+            musicWebView = freshView
+            uiState.update { it.copy(hasMusicDrawer = false, isMusicDrawerOpen = false, musicProgress = 0) }
+        } else {
+            moviesWebView = freshView
+            uiState.update { it.copy(moviesProgress = 0) }
+        }
+
+        if (oldIndex >= 0) {
+            webViewContainer.addView(freshView, oldIndex)
+        } else {
+            webViewContainer.addView(freshView)
+        }
+
+        val safeHost = recoverUrl?.let { runCatching { android.net.Uri.parse(it).host }.getOrNull() }
+        val targetUrl = if (
+            !recoverUrl.isNullOrBlank() &&
+            recoverUrl.startsWith("https://", ignoreCase = true) &&
+            WebViewConfigurator.isAllowedHost(safeHost, tab)
+        ) {
+            recoverUrl
+        } else {
+            WebUrlConfig.currentUrl(tab)
+        }
+        updateTabError(tab, null)
+        freshView.loadUrl(targetUrl)
+    }
+
     override fun onExternalLinkError() {
         showMessage(getString(R.string.external_link_unavailable))
     }

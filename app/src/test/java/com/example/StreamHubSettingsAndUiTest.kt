@@ -276,4 +276,106 @@ class StreamHubSettingsAndUiTest {
         composeTestRule.onNodeWithTag("settings_music_url_input").performScrollTo().assertIsDisplayed()
         composeTestRule.onNodeWithTag("settings_movies_url_input").performScrollTo().assertIsDisplayed()
     }
+
+    @Test
+    fun `WebViewConfigurator neutralizes speculation rules and ignores prefetch or aborted errors`() {
+        val songUrl = "https://music.1412520.xyz/https://music.apple.com/ca/song/snookie/684879"
+
+        // Cloudflare Speed Brain speculation-rules endpoint on allowed host is neutralized
+        assertTrue(WebViewConfigurator.isSpeculationRulesRequest("https://music.1412520.xyz/cdn-cgi/speculation", AppTab.MUSIC))
+        assertFalse(WebViewConfigurator.isSpeculationRulesRequest("https://evil.example.com/cdn-cgi/speculation", AppTab.MUSIC))
+        assertFalse(WebViewConfigurator.isSpeculationRulesRequest(songUrl, AppTab.MUSIC))
+
+        // Prefetch headers are detected case-insensitively
+        assertTrue(WebViewConfigurator.isPrefetchRequest(mapOf("Sec-Purpose" to "prefetch")))
+        assertTrue(WebViewConfigurator.isPrefetchRequest(mapOf("purpose" to "prerender")))
+        assertFalse(WebViewConfigurator.isPrefetchRequest(mapOf("Accept" to "text/html")))
+
+        // Aborted, cache-miss, prefetch, non-HTTPS, and external-host errors must NOT trigger No Connection
+        assertFalse(
+            WebViewConfigurator.shouldReportMainFrameError(
+                url = songUrl,
+                errorCode = -1,
+                description = "net::ERR_ABORTED",
+                headers = emptyMap(),
+                tab = AppTab.MUSIC,
+            ),
+        )
+        assertFalse(
+            WebViewConfigurator.shouldReportMainFrameError(
+                url = songUrl,
+                errorCode = -1,
+                description = "net::ERR_CACHE_MISS",
+                headers = emptyMap(),
+                tab = AppTab.MUSIC,
+            ),
+        )
+        assertFalse(
+            WebViewConfigurator.shouldReportMainFrameError(
+                url = songUrl,
+                errorCode = -2,
+                description = "net::ERR_INTERNET_DISCONNECTED",
+                headers = mapOf("Sec-Purpose" to "prefetch"),
+                tab = AppTab.MUSIC,
+            ),
+        )
+        assertFalse(
+            WebViewConfigurator.shouldReportMainFrameError(
+                url = "https://other.example.com/page",
+                errorCode = -2,
+                description = "net::ERR_NAME_NOT_RESOLVED",
+                headers = emptyMap(),
+                tab = AppTab.MUSIC,
+            ),
+        )
+
+        // Genuine main-frame offline error on the allowed host IS reported
+        assertTrue(
+            WebViewConfigurator.shouldReportMainFrameError(
+                url = songUrl,
+                errorCode = -2,
+                description = "net::ERR_INTERNET_DISCONNECTED",
+                headers = mapOf("Accept" to "text/html"),
+                tab = AppTab.MUSIC,
+            ),
+        )
+
+        // HTTP 5xx only triggers overlay for real HTML main-frame responses on the allowed host
+        assertFalse(
+            WebViewConfigurator.shouldReportMainFrameHttpError(
+                url = songUrl,
+                statusCode = 404,
+                mimeType = "text/html",
+                headers = emptyMap(),
+                tab = AppTab.MUSIC,
+            ),
+        )
+        assertFalse(
+            WebViewConfigurator.shouldReportMainFrameHttpError(
+                url = songUrl,
+                statusCode = 502,
+                mimeType = "application/json",
+                headers = emptyMap(),
+                tab = AppTab.MUSIC,
+            ),
+        )
+        assertFalse(
+            WebViewConfigurator.shouldReportMainFrameHttpError(
+                url = songUrl,
+                statusCode = 503,
+                mimeType = "text/html",
+                headers = mapOf("Sec-Purpose" to "prefetch"),
+                tab = AppTab.MUSIC,
+            ),
+        )
+        assertTrue(
+            WebViewConfigurator.shouldReportMainFrameHttpError(
+                url = songUrl,
+                statusCode = 502,
+                mimeType = "text/html; charset=utf-8",
+                headers = emptyMap(),
+                tab = AppTab.MUSIC,
+            ),
+        )
+    }
 }

@@ -77,6 +77,7 @@ object WebViewConfigurator {
         fun onShowCustomView(view: View, callback: WebChromeClient.CustomViewCallback)
         fun onHideCustomView()
         fun onPageFinished(tab: AppTab, view: WebView)
+        fun onRenderProcessGone(tab: AppTab, failedUrl: String?) {}
     }
 
     private val externalSchemes = setOf("mailto", "market", "tel", "sms", "geo")
@@ -153,6 +154,26 @@ object WebViewConfigurator {
         )
 
         webView.webViewClient = object : WebViewClient() {
+            private var mainFrameErrorInCurrentLoad = false
+
+            override fun shouldInterceptRequest(
+                view: WebView,
+                request: WebResourceRequest,
+            ): WebResourceResponse? {
+                val urlStr = request.url?.toString()
+                if (isSpeculationRulesRequest(urlStr, tab)) {
+                    return WebResourceResponse(
+                        "application/speculationrules+json",
+                        "UTF-8",
+                        200,
+                        "OK",
+                        mapOf("Cache-Control" to "no-store"),
+                        """{"prefetch":[]}""".byteInputStream(Charsets.UTF_8),
+                    )
+                }
+                return super.shouldInterceptRequest(view, request)
+            }
+
             override fun shouldOverrideUrlLoading(
                 view: WebView,
                 request: WebResourceRequest,
@@ -225,6 +246,7 @@ object WebViewConfigurator {
 
             override fun onPageStarted(view: WebView, url: String?, favicon: Bitmap?) {
                 super.onPageStarted(view, url, favicon)
+                mainFrameErrorInCurrentLoad = false
                 callbacks.onPageError(tab, isError = false, failedUrl = null)
             }
 
@@ -244,6 +266,9 @@ object WebViewConfigurator {
                 } else {
                     WebBridge.injectMoviesBridgeScript(view)
                 }
+                if (!mainFrameErrorInCurrentLoad) {
+                    callbacks.onPageError(tab, isError = false, failedUrl = null)
+                }
                 callbacks.onPageFinished(tab, view)
             }
 
@@ -253,11 +278,25 @@ object WebViewConfigurator {
                 error: WebResourceError,
             ) {
                 super.onReceivedError(view, request, error)
-                if (request.isForMainFrame) {
+                val reqUrl = request.url?.toString()
+                val description = error.description?.toString()
+                if (request.isForMainFrame && shouldReportMainFrameError(
+                        url = reqUrl,
+                        errorCode = error.errorCode,
+                        description = description,
+                        headers = request.requestHeaders,
+                        tab = tab,
+                    )
+                ) {
+                    Log.w(
+                        "StreamHubWeb",
+                        "Main-frame error on ${tab.id}: code=${error.errorCode} desc=${description.orEmpty()}",
+                    )
+                    mainFrameErrorInCurrentLoad = true
                     callbacks.onPageError(
                         tab = tab,
                         isError = true,
-                        failedUrl = request.url?.toString(),
+                        failedUrl = reqUrl,
                     )
                 }
             }
@@ -268,11 +307,24 @@ object WebViewConfigurator {
                 errorResponse: WebResourceResponse,
             ) {
                 super.onReceivedHttpError(view, request, errorResponse)
-                if (request.isForMainFrame && errorResponse.statusCode >= 500) {
+                val reqUrl = request.url?.toString()
+                if (request.isForMainFrame && shouldReportMainFrameHttpError(
+                        url = reqUrl,
+                        statusCode = errorResponse.statusCode,
+                        mimeType = errorResponse.mimeType,
+                        headers = request.requestHeaders,
+                        tab = tab,
+                    )
+                ) {
+                    Log.w(
+                        "StreamHubWeb",
+                        "Main-frame HTTP ${errorResponse.statusCode} on ${tab.id}",
+                    )
+                    mainFrameErrorInCurrentLoad = true
                     callbacks.onPageError(
                         tab = tab,
                         isError = true,
-                        failedUrl = request.url?.toString(),
+                        failedUrl = reqUrl,
                     )
                 }
             }
@@ -298,6 +350,7 @@ object WebViewConfigurator {
                 val isMainFrameHost = errorHost != null && isAllowedHost(errorHost, tab) &&
                     (view.url.isNullOrBlank() || errorUrl == view.url || errorUrl.trimEnd('/') == activeTabUrl.trimEnd('/'))
                 if (isMainFrameHost) {
+                    mainFrameErrorInCurrentLoad = true
                     callbacks.onPageError(
                         tab = tab,
                         isError = true,
@@ -310,11 +363,11 @@ object WebViewConfigurator {
                 view: WebView,
                 detail: android.webkit.RenderProcessGoneDetail,
             ): Boolean {
-                callbacks.onPageError(
-                    tab = tab,
-                    isError = true,
-                    failedUrl = view.url ?: WebUrlConfig.currentUrl(tab),
-                )
+                val crashed = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) detail.didCrash() else false
+                Log.w("StreamHubWeb", "Render process gone on ${tab.id}: didCrash=$crashed")
+                val recoverUrl = view.url?.takeIf { it.startsWith("https://", ignoreCase = true) }
+                    ?: WebUrlConfig.currentUrl(tab)
+                callbacks.onRenderProcessGone(tab, recoverUrl)
                 return true
             }
         }
@@ -343,6 +396,86 @@ object WebViewConfigurator {
         val normalized = host.lowercase(Locale.ROOT).removePrefix("www.")
         val target = WebUrlConfig.currentHost(tab)
         return normalized == target || normalized.endsWith(".$target")
+    }
+
+    private val ignorableMainFrameErrorTokens = listOf(
+        "ERR_ABORTED",
+        "ERR_CACHE_MISS",
+        "ERR_BLOCKED_BY_CLIENT",
+        "ERR_BLOCKED_BY_ORB",
+        "ERR_BLOCKED_BY_RESPONSE",
+        "ERR_DISALLOWED_URL_SCHEME",
+        "ERR_UNKNOWN_URL_SCHEME",
+        "ERR_UNSAFE_REDIRECT",
+    )
+
+    internal fun isPrefetchRequest(headers: Map<String, String>?): Boolean {
+        if (headers.isNullOrEmpty()) return false
+        for ((key, value) in headers) {
+            val lowerKey = key.lowercase(Locale.ROOT)
+            if (lowerKey == "sec-purpose" || lowerKey == "purpose" || lowerKey == "x-purpose") {
+                val lowerVal = value.lowercase(Locale.ROOT)
+                if ("prefetch" in lowerVal || "prerender" in lowerVal || "preview" in lowerVal) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    internal fun isSpeculationRulesRequest(url: String?, tab: AppTab): Boolean {
+        if (url.isNullOrBlank() || !url.startsWith("https://", ignoreCase = true)) return false
+        val parsed = try {
+            Uri.parse(url)
+        } catch (_: Exception) {
+            return false
+        }
+        if (!isAllowedHost(parsed.host, tab)) return false
+        return parsed.encodedPath?.lowercase(Locale.ROOT) == "/cdn-cgi/speculation"
+    }
+
+    internal fun shouldReportMainFrameError(
+        url: String?,
+        errorCode: Int,
+        description: String?,
+        headers: Map<String, String>?,
+        tab: AppTab,
+    ): Boolean {
+        if (url.isNullOrBlank() || !url.startsWith("https://", ignoreCase = true)) return false
+        if (isPrefetchRequest(headers)) return false
+        if (errorCode == WebViewClient.ERROR_UNSUPPORTED_SCHEME) return false
+        val host = try {
+            Uri.parse(url).host
+        } catch (_: Exception) {
+            null
+        }
+        if (!isAllowedHost(host, tab)) return false
+        val upperDesc = description.orEmpty().uppercase(Locale.ROOT)
+        if (ignorableMainFrameErrorTokens.any { it in upperDesc }) return false
+        return true
+    }
+
+    internal fun shouldReportMainFrameHttpError(
+        url: String?,
+        statusCode: Int,
+        mimeType: String?,
+        headers: Map<String, String>?,
+        tab: AppTab,
+    ): Boolean {
+        if (statusCode < 500) return false
+        if (url.isNullOrBlank() || !url.startsWith("https://", ignoreCase = true)) return false
+        if (isPrefetchRequest(headers)) return false
+        val host = try {
+            Uri.parse(url).host
+        } catch (_: Exception) {
+            null
+        }
+        if (!isAllowedHost(host, tab)) return false
+        val normalizedMime = mimeType?.substringBefore(';')?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        if (normalizedMime.isNotEmpty() && normalizedMime != "text/html" && normalizedMime != "application/xhtml+xml") {
+            return false
+        }
+        return true
     }
 
     fun saveState(webView: WebView?, bundle: Bundle, key: String) {
