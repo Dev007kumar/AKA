@@ -207,6 +207,7 @@ object WebViewConfigurator {
                             mimeType = null,
                             suggestedName = pathName,
                             forceAudio = true,
+                            tab = tab,
                             callbacks = callbacks,
                         )
                     }
@@ -382,6 +383,7 @@ object WebViewConfigurator {
         mimeType: String?,
         suggestedName: String? = null,
         forceAudio: Boolean = false,
+        tab: AppTab = AppTab.MUSIC,
         callbacks: TabWebCallbacks,
     ) {
         val parsed = Uri.parse(url)
@@ -397,6 +399,7 @@ object WebViewConfigurator {
             mimeType = mimeType,
             suggestedName = suggestedName,
             forceAudio = forceAudio,
+            tab = tab,
             callbacks = callbacks,
         )
     }
@@ -409,6 +412,7 @@ object WebViewConfigurator {
         mimeType: String?,
         suggestedName: String? = null,
         forceAudio: Boolean = false,
+        tab: AppTab = AppTab.MUSIC,
         callbacks: TabWebCallbacks,
     ) {
         try {
@@ -438,11 +442,14 @@ object WebViewConfigurator {
                 }
                 if (!resolvedMime.isNullOrBlank()) setMimeType(resolvedMime)
                 if (!userAgent.isNullOrBlank()) addRequestHeader("User-Agent", userAgent)
+                val tabUrl = WebUrlConfig.currentUrl(tab)
                 val cookies = CookieManager.getInstance().getCookie(uri.toString())
-                    ?: CookieManager.getInstance().getCookie(AppTab.MUSIC.url)
+                    ?: tabUrl.takeIf { it.isNotBlank() }?.let { CookieManager.getInstance().getCookie(it) }
                 if (!cookies.isNullOrBlank()) addRequestHeader("Cookie", cookies)
-                addRequestHeader("Referer", AppTab.MUSIC.url)
-                addRequestHeader("Origin", AppTab.MUSIC.url.trimEnd('/'))
+                if (tabUrl.startsWith("https://", ignoreCase = true)) {
+                    addRequestHeader("Referer", tabUrl)
+                    addRequestHeader("Origin", WebUrlConfig.currentOrigin(tab))
+                }
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
                 if (isAudio) {
                     setDestinationInExternalFilesDir(context, Environment.DIRECTORY_MUSIC, fileName)
@@ -538,6 +545,7 @@ object WebViewConfigurator {
                 mimeType = mimeType,
                 suggestedName = parsedName,
                 forceAudio = isAudio,
+                tab = tab,
                 callbacks = callbacks,
             )
         }

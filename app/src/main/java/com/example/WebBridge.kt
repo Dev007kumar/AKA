@@ -793,6 +793,7 @@ class WebBridge(
                         low === "music" ||
                         low === "apple music" ||
                         low === "am-hook" ||
+                        low === "fantastic" ||
                         low === "streamhub" ||
                         low === "music.1412520.xyz" ||
                         low === String(window.location.hostname || "").toLowerCase() ||
@@ -1496,9 +1497,6 @@ class WebBridge(
                             "  flex: 1 1 100% !important;",
                             "  grid-column: 1 / -1 !important;",
                             "}",
-                            "main, [role='main'] {",
-                            "  overscroll-behavior-y: contain !important;",
-                            "}",
                             "html.sh-mobile-drawer-enabled [data-sh-main='1'] * {",
                             "  box-sizing: border-box !important;",
                             "}",
@@ -1521,6 +1519,9 @@ class WebBridge(
                             "}",
                             "html.sh-mobile-drawer-enabled [data-sh-scroll-x='1']::-webkit-scrollbar {",
                             "  display: none !important;",
+                            "}",
+                            "html.sh-mobile-drawer-enabled body[data-sh-no-pl='1'] {",
+                            "  padding-left: 0 !important;",
                             "}",
                             "html.sh-mobile-drawer-enabled [data-sh-no-pl='1'] {",
                             "  padding-left: 16px !important;",
@@ -2135,6 +2136,8 @@ class WebBridge(
                 function isValidPlayerRect(el, vw, vh) {
                     if (!el || el === document.body || el === document.documentElement) return false;
                     if (el.id === "sh-drawer-backdrop") return false;
+                    if (el.hidden || el.hasAttribute("hidden")) return false;
+                    if (el.closest && el.closest("#lyrics-overlay, .lyrics-controls, [role='dialog'], [aria-modal='true']")) return false;
                     if (el.getAttribute("role") === "dialog" || el.getAttribute("aria-modal") === "true") return false;
                     var cs = getComputedStyle(el);
                     if (cs.display === "none" || cs.visibility === "hidden" || parseFloat(cs.opacity || "1") <= 0.05) return false;
@@ -2270,6 +2273,45 @@ class WebBridge(
                     } catch (e) {}
                 }
 
+                function hasNativeMobileNav() {
+                    try {
+                        if (window.FANTASTIC_HOST) return true;
+                        if (document.getElementById("nav-toggle") && document.getElementById("nav-content")) return true;
+                        if (document.querySelector("nav.navigation .menuicon, nav.navigation button[aria-controls='nav-content']")) return true;
+                        if (document.getElementById("lyrics-overlay") && document.getElementById("downloads")) return true;
+                        var navs = document.querySelectorAll("nav, header");
+                        for (var i = 0; i < navs.length; i++) {
+                            var toggles = navs[i].querySelectorAll("button[aria-controls][aria-expanded]");
+                            for (var t = 0; t < toggles.length; t++) {
+                                var btn = toggles[t];
+                                var sig = ((btn.getAttribute("aria-controls") || "") + " " +
+                                    (btn.getAttribute("aria-label") || "") + " " +
+                                    (btn.id || "") + " " +
+                                    (typeof btn.className === "string" ? btn.className : "")).toLowerCase();
+                                if (/\b(nav|menu|drawer|sidebar)\b|nav-content|menuicon/.test(sig)) {
+                                    return true;
+                                }
+                            }
+                        }
+                    } catch (e) {}
+                    return false;
+                }
+
+                function isOverlayOrFloatingSibling(el) {
+                    if (!el) return true;
+                    if (el.hidden || el.hasAttribute("hidden")) return true;
+                    var id = (el.id || "").toLowerCase();
+                    if (id === "player" || id === "lyrics-overlay" || id === "downloads" || id === "picker" || id === "quality-panel") return true;
+                    var role = (el.getAttribute && (el.getAttribute("role") || "")).toLowerCase();
+                    if (role === "dialog" || role === "menu" || role === "listbox" || role === "tooltip" || role === "status") return true;
+                    if (el.getAttribute && el.getAttribute("aria-modal") === "true") return true;
+                    var cls = (typeof el.className === "string" ? el.className : "").toLowerCase();
+                    if (/\b(picker|picker-scrim|toast|menu|menu-scrim|dl-dock|lyrics-overlay|modal|dialog|overlay|drawer|player)\b/.test(cls)) return true;
+                    var cs = getComputedStyle(el);
+                    if (cs.position === "fixed" || cs.position === "absolute" || cs.display === "none") return true;
+                    return false;
+                }
+
                 function clearMobileLayoutFix() {
                     var html = document.documentElement;
                     if (!html) return;
@@ -2277,13 +2319,30 @@ class WebBridge(
                     html.classList.remove("sh-drawer-open");
                     html.classList.remove("sh-drawer-ready");
                     html.classList.remove("sh-drawer-dragging");
-                    var playerNodes = document.querySelectorAll("[data-sh-player-bar='1'], [data-sh-player-wrap='1'], [data-sh-player-card='1'], [data-sh-player-flex-text='1']");
-                    for (var i = 0; i < playerNodes.length; i++) {
-                        playerNodes[i].removeAttribute("data-sh-player-bar");
-                        playerNodes[i].removeAttribute("data-sh-player-wrap");
-                        playerNodes[i].removeAttribute("data-sh-player-card");
-                        playerNodes[i].removeAttribute("data-sh-player-flex-text");
+                    var tagged = document.querySelectorAll(
+                        "[data-sh-player-bar], [data-sh-player-wrap], [data-sh-player-card], [data-sh-player-flex-text], " +
+                        "[data-sh-shell], [data-sh-main], [data-sh-sidebar], [data-sh-no-pl], [data-sh-no-ml], " +
+                        "[data-sh-no-left], [data-sh-full-w], [data-sh-collapse-grid], [data-sh-collapse-slot], " +
+                        "[data-sh-hide-spacer], [data-sh-bg-fallback], [data-sh-wrap], [data-sh-scroll-x]"
+                    );
+                    var attrs = [
+                        "data-sh-player-bar", "data-sh-player-wrap", "data-sh-player-card", "data-sh-player-flex-text",
+                        "data-sh-shell", "data-sh-main", "data-sh-sidebar", "data-sh-no-pl", "data-sh-no-ml",
+                        "data-sh-no-left", "data-sh-full-w", "data-sh-collapse-grid", "data-sh-collapse-slot",
+                        "data-sh-hide-spacer", "data-sh-bg-fallback", "data-sh-wrap", "data-sh-scroll-x"
+                    ];
+                    for (var i = 0; i < tagged.length; i++) {
+                        if (tagged[i].getAttribute("data-sh-sidebar") === "1" && tagged[i].getAttribute("data-sh-bg-injected") === "1") {
+                            tagged[i].style.removeProperty("background-color");
+                            tagged[i].removeAttribute("data-sh-bg-injected");
+                        }
+                        for (var a = 0; a < attrs.length; a++) {
+                            tagged[i].removeAttribute(attrs[a]);
+                        }
                     }
+                    var bd = document.getElementById("sh-drawer-backdrop");
+                    if (bd && bd.parentElement) bd.parentElement.removeChild(bd);
+                    detectedSidebarEl = null;
                     postSidebarState(false, false);
                 }
 
@@ -2296,7 +2355,7 @@ class WebBridge(
                         var vh = window.innerHeight || document.documentElement.clientHeight || 0;
                         if (vw <= 0 || vh <= 0) return;
 
-                        if (vw >= MOBILE_BREAKPOINT) {
+                        if (vw >= MOBILE_BREAKPOINT || hasNativeMobileNav()) {
                             lastLayoutWidth = vw;
                             lastLayoutUrl = window.location.href || "";
                             clearMobileLayoutFix();
@@ -2314,6 +2373,10 @@ class WebBridge(
                             return;
                         }
 
+                        if (urlChanged) {
+                            detectedSidebarEl = null;
+                        }
+
                         ensureMobileCss();
                         var sidebar = findSidebarElement();
                         if (!sidebar) {
@@ -2328,6 +2391,7 @@ class WebBridge(
                             var bodyBg = document.body ? (getComputedStyle(document.body).backgroundColor || "").replace(/\s+/g, "") : "";
                             if (bodyBg && bodyBg !== "transparent" && bodyBg !== "rgba(0,0,0,0)") {
                                 sidebar.style.setProperty("background-color", getComputedStyle(document.body).backgroundColor, "important");
+                                sidebar.setAttribute("data-sh-bg-injected", "1");
                             } else {
                                 sidebar.setAttribute("data-sh-bg-fallback", "1");
                             }
@@ -2337,13 +2401,17 @@ class WebBridge(
 
                         var shell = sidebar.parentElement;
                         if (shell && shell !== document.documentElement) {
-                            shell.setAttribute("data-sh-shell", "1");
+                            var isBodyShell = shell === document.body;
+                            if (!isBodyShell) {
+                                shell.setAttribute("data-sh-shell", "1");
+                            }
                             var kids = shell.children;
                             for (var i = 0; i < kids.length; i++) {
                                 var kid = kids[i];
                                 if (kid === sidebar || kid.id === "sh-drawer-backdrop") continue;
                                 var tag = (kid.tagName || "").toUpperCase();
                                 if (tag === "SCRIPT" || tag === "STYLE") continue;
+                                if (isBodyShell && isOverlayOrFloatingSibling(kid)) continue;
                                 kid.setAttribute("data-sh-main", "1");
                             }
                         }

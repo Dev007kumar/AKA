@@ -324,8 +324,8 @@ fun StreamHubScreen(
                             outputDevice = uiState.outputDevice,
                             advancedEqEnabled = uiState.advancedEqSettings.enabled,
                             activeHost = when (uiState.selectedTab) {
-                                AppTab.MUSIC -> WebUrlConfig.currentHost(AppTab.MUSIC)
-                                AppTab.MOVIES -> WebUrlConfig.currentHost(AppTab.MOVIES)
+                                AppTab.MUSIC -> WebUrlConfig.hostFromUrl(uiState.musicUrl, AppTab.MUSIC.baseHost)
+                                AppTab.MOVIES -> WebUrlConfig.hostFromUrl(uiState.moviesUrl, AppTab.MOVIES.baseHost)
                                 AppTab.OFFLINE -> AppTab.OFFLINE.baseHost
                             },
                             onReload = onReloadActive,
@@ -696,8 +696,8 @@ private fun StreamHubTopBar(
                 val isVeryCompact = maxWidth < 360.dp
                 val hideSubtitle = maxWidth < 400.dp
                 val collapseMusicPlaylist = selectedTab == AppTab.MUSIC && maxWidth < 380.dp
-                val collapseMusicSecondary = selectedTab == AppTab.MUSIC && maxWidth < 460.dp
-                val collapseOfflineSecondary = selectedTab == AppTab.OFFLINE && maxWidth < 430.dp
+                val collapseMusicSecondary = selectedTab == AppTab.MUSIC && maxWidth < 560.dp
+                val collapseOfflineSecondary = selectedTab == AppTab.OFFLINE && maxWidth < 460.dp
                 val showOverflowMenu = collapseMusicSecondary || collapseOfflineSecondary
                 val showMusicDrawerButton = selectedTab == AppTab.MUSIC && hasMusicDrawer
 
@@ -1344,12 +1344,14 @@ private fun OfflineErrorOverlay(
                 }
                 Spacer(modifier = Modifier.height(sectionGap))
                 Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
                     Button(
                         onClick = onRetry,
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .height(50.dp)
                             .testTag("retry_button"),
                         shape = RoundedCornerShape(14.dp),
@@ -1374,6 +1376,7 @@ private fun OfflineErrorOverlay(
                     OutlinedButton(
                         onClick = onOpenSettings,
                         modifier = Modifier
+                            .weight(1f, fill = false)
                             .height(50.dp)
                             .testTag("error_change_url_button"),
                         shape = RoundedCornerShape(14.dp),

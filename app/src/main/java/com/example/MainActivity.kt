@@ -1168,17 +1168,27 @@ class MainActivity : ComponentActivity(),
                 AppTab.MUSIC -> state.copy(
                     musicUrl = targetUrl,
                     isMusicUrlCustom = WebUrlConfig.isUsingCustomUrl(this, AppTab.MUSIC),
+                    hasMusicDrawer = false,
+                    isMusicDrawerOpen = false,
+                    musicProgress = 0,
                 )
                 AppTab.MOVIES -> state.copy(
                     moviesUrl = targetUrl,
                     isMoviesUrlCustom = WebUrlConfig.isUsingCustomUrl(this, AppTab.MOVIES),
+                    moviesProgress = 0,
                 )
                 AppTab.OFFLINE -> state
             }
         }
         when (tab) {
-            AppTab.MUSIC -> if (::musicWebView.isInitialized) musicWebView.loadUrl(targetUrl)
-            AppTab.MOVIES -> if (::moviesWebView.isInitialized) moviesWebView.loadUrl(targetUrl)
+            AppTab.MUSIC -> if (::musicWebView.isInitialized) {
+                musicWebView.stopLoading()
+                musicWebView.loadUrl(targetUrl)
+            }
+            AppTab.MOVIES -> if (::moviesWebView.isInitialized) {
+                moviesWebView.stopLoading()
+                moviesWebView.loadUrl(targetUrl)
+            }
             AppTab.OFFLINE -> Unit
         }
     }
@@ -1397,7 +1407,7 @@ class MainActivity : ComponentActivity(),
                 userAgent = musicWebView.settings.userAgentString,
                 contentDisposition = null,
                 contentLength = item.totalBytes,
-                refererUrl = AppTab.MUSIC.url,
+                refererUrl = WebUrlConfig.currentUrl(AppTab.MUSIC),
                 isAudio = true,
             )
         } else {

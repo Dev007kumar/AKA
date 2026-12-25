@@ -85,16 +85,23 @@ object WebUrlConfig {
 
     fun currentHost(tab: AppTab): String {
         if (!tab.isWebTab) return tab.baseHost
-        val host = runCatching { Uri.parse(currentUrl(tab)).host }.getOrNull()
+        return hostFromUrl(currentUrl(tab), tab.baseHost)
+    }
+
+    fun hostFromUrl(url: String, fallbackHost: String): String {
+        val host = runCatching { Uri.parse(url).host }.getOrNull()
         return host?.lowercase(Locale.ROOT)?.removePrefix("www.")?.takeIf { it.isNotBlank() }
-            ?: tab.baseHost
+            ?: fallbackHost
     }
 
     fun currentOrigin(tab: AppTab): String {
         val uri = runCatching { Uri.parse(currentUrl(tab)) }.getOrNull()
         val scheme = uri?.scheme?.takeIf { it.equals("https", ignoreCase = true) } ?: "https"
         val authority = uri?.encodedAuthority?.takeIf { it.isNotBlank() }
-        return if (authority != null) "$scheme://$authority" else tab.url.trimEnd('/')
+        if (authority != null) return "$scheme://$authority"
+        val defaultUri = runCatching { Uri.parse(tab.url) }.getOrNull()
+        val defaultAuth = defaultUri?.encodedAuthority?.takeIf { it.isNotBlank() }
+        return if (defaultAuth != null) "https://$defaultAuth" else "https://${tab.baseHost}"
     }
 
     fun isUsingCustomUrl(context: Context, tab: AppTab): Boolean {
